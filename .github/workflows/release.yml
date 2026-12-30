@@ -57,6 +57,23 @@ jobs:
             npm publish
           fi
 
+      # npm serves a new version a few minutes after accepting it, and the MCP
+      # registry rejects a version npm does not serve yet.
+      - name: Wait for npm to serve the version
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          URL="https://registry.npmjs.org/@quilt-dev%2fcli/$VERSION"
+          for attempt in $(seq 1 60); do
+            if curl -sf --max-time 10 -o /dev/null "$URL"; then
+              echo "npm serves $VERSION"
+              exit 0
+            fi
+            echo "npm does not serve $VERSION yet (attempt $attempt of 60)"
+            sleep 10
+          done
+          echo "npm did not serve $VERSION in time; re-run this job once it does" >&2
+          exit 1
+
       - name: Publish to the MCP registry (skip if version already live)
         run: |
           VERSION=$(node -p "require('./package.json').version")
