@@ -17,7 +17,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22.12.0"
   },
   "author": "Wilson Overfield",
   "homepage": "https://github.com/wkoverfield/quilt#readme",

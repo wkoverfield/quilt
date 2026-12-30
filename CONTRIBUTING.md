@@ -13,7 +13,7 @@ npm run build       # tsc -> dist/
 npm test            # build + run the acceptance suite against fixture repos
 ```
 
-Requires Node 20+ and `git` on the PATH.
+Requires Node 22.12+ and `git` on the PATH.
 
 Run the CLI from source while you work:
 
