@@ -21,6 +21,8 @@ All notable changes to Quilt are documented here. The format is based on
 
 ### Changed
 
+- **Breaking:** requires Node 22.12 or newer. Node 20 reached end of life in
+  April 2026.
 - The coordination snippet (v6) teaches one flow: use your own id, reserve
   files, commit your lines. Re-run `quilt setup` to refresh it.
 - An edit under a hook-derived id is denied, not credited to the holder, when
