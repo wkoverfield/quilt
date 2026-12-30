@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
-import Parser from "web-tree-sitter";
+import { fileURLToPath } from "node:url";
+import { Language, Parser, type Node as SyntaxNode, type Tree } from "web-tree-sitter";
 
 /** A named, line-ranged code symbol (function, class, etc.). */
 export interface CodeSymbol {
@@ -62,6 +63,16 @@ function ext(path: string): string {
 }
 
 /**
+ * Where a grammar's wasm lives. @vscode/tree-sitter-wasm has no C grammar, so
+ * that one ships in grammars/, one level above both src/ and dist/.
+ */
+function grammarPath(g: Grammar): string {
+  return g === "c"
+    ? fileURLToPath(new URL("../grammars/tree-sitter-c.wasm", import.meta.url))
+    : require.resolve(`@vscode/tree-sitter-wasm/wasm/tree-sitter-${g}.wasm`);
+}
+
+/**
  * One-time async initialization of the tree-sitter runtime and grammars.
  * Idempotent and best-effort: if anything fails (missing wasm, load error),
  * `ready` stays false and parseSymbols() degrades to [] so callers fall back to
@@ -74,8 +85,7 @@ export function initSymbols(): Promise<void> {
     await Parser.init();
     const grammars = new Set(Object.values(GRAMMAR_BY_EXT));
     for (const g of grammars) {
-      const wasm = require.resolve(`tree-sitter-wasms/out/tree-sitter-${g}.wasm`);
-      const lang = await Parser.Language.load(wasm);
+      const lang = await Language.load(grammarPath(g));
       const p = new Parser();
       p.setLanguage(lang);
       parsers.set(g, p);
@@ -109,8 +119,8 @@ function symbolKind(nodeType: string): CodeSymbol["kind"] | null {
 
 /** 1-based inclusive line range of a node, including any leading `export`. */
 function range(
-  node: Parser.SyntaxNode,
-  outer: Parser.SyntaxNode,
+  node: SyntaxNode,
+  outer: SyntaxNode,
 ): { startLine: number; endLine: number } {
   return {
     startLine: outer.startPosition.row + 1,
@@ -119,8 +129,8 @@ function range(
 }
 
 function pushDeclarators(
-  node: Parser.SyntaxNode,
-  outer: Parser.SyntaxNode,
+  node: SyntaxNode,
+  outer: SyntaxNode,
   out: CodeSymbol[],
 ): void {
   // `const a = 1, b = 2` -> one "value" symbol per declarator.
@@ -136,7 +146,7 @@ function pushDeclarators(
   }
 }
 
-function collect(top: Parser.SyntaxNode, out: CodeSymbol[]): void {
+function collect(top: SyntaxNode, out: CodeSymbol[]): void {
   // Unwrap `export` / `export default` to the underlying declaration.
   let node = top;
   if (node.type === "export_statement") {
@@ -214,14 +224,14 @@ const CALL_SPEC: Partial<Record<Grammar, { node: string; field: string }>> = {
 // Step into a declarator's inner declarator. pointer_declarator carries a named
 // `declarator` field; reference_declarator / parenthesized_declarator expose
 // their child only as an unnamed-positional named child, so fall back to that.
-function declaratorChild(d: Parser.SyntaxNode): Parser.SyntaxNode | null {
+function declaratorChild(d: SyntaxNode): SyntaxNode | null {
   return d.childForFieldName("declarator") ?? d.namedChildren[0] ?? null;
 }
 
-function cFunctionName(node: Parser.SyntaxNode): string | null {
-  let d: Parser.SyntaxNode | null = declaratorChild(node);
+function cFunctionName(node: SyntaxNode): string | null {
+  let d: SyntaxNode | null = declaratorChild(node);
   while (d && d.type !== "function_declarator") d = declaratorChild(d);
-  let name: Parser.SyntaxNode | null = d?.childForFieldName("declarator") ?? null;
+  let name: SyntaxNode | null = d?.childForFieldName("declarator") ?? null;
   while (name && name.childForFieldName("declarator")) name = name.childForFieldName("declarator");
   if (!name) return null;
   // Accept a plain or C++-qualified identifier; reject anything exotic (e.g. a
@@ -230,12 +240,12 @@ function cFunctionName(node: Parser.SyntaxNode): string | null {
   return /^[A-Za-z_~]\w*(::~?[A-Za-z_]\w*)*$/.test(name.text) ? name.text : null;
 }
 
-function lineRange(node: Parser.SyntaxNode): { startLine: number; endLine: number } {
+function lineRange(node: SyntaxNode): { startLine: number; endLine: number } {
   return { startLine: node.startPosition.row + 1, endLine: node.endPosition.row + 1 };
 }
 
 /** Extract top-level symbols for Python / Go / Rust from one top-level node. */
-function collectLang(top: Parser.SyntaxNode, out: CodeSymbol[], grammar: Grammar): void {
+function collectLang(top: SyntaxNode, out: CodeSymbol[], grammar: Grammar): void {
   // Python: `@deco`-wrapped def/class — unwrap, but keep the decorator span.
   if (grammar === "python" && top.type === "decorated_definition") {
     const inner = top.namedChildren.find(
@@ -293,7 +303,7 @@ function collectLang(top: Parser.SyntaxNode, out: CodeSymbol[], grammar: Grammar
 }
 
 /** Top-level symbols of a parsed file, dispatching to the right grammar's rules. */
-function collectAll(root: Parser.SyntaxNode, grammar: Grammar): CodeSymbol[] {
+function collectAll(root: SyntaxNode, grammar: Grammar): CodeSymbol[] {
   const symbols: CodeSymbol[] = [];
   for (const top of root.namedChildren) {
     if (isJsFamily(grammar)) collect(top, symbols);
@@ -314,7 +324,7 @@ function withTree<T>(
   path: string,
   content: string,
   fallback: T,
-  fn: (root: Parser.SyntaxNode, grammar: Grammar) => T,
+  fn: (root: SyntaxNode, grammar: Grammar) => T,
 ): T {
   if (!ready) return fallback;
   const grammar = GRAMMAR_BY_EXT[ext(path)];
@@ -322,10 +332,10 @@ function withTree<T>(
   const parser = parsers.get(grammar);
   if (!parser) return fallback;
 
-  let tree: Parser.Tree | null = null;
+  let tree: Tree | null = null;
   try {
     tree = parser.parse(content);
-    return fn(tree.rootNode, grammar);
+    return tree ? fn(tree.rootNode, grammar) : fallback;
   } catch {
     return fallback;
   } finally {

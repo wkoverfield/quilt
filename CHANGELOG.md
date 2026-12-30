@@ -27,6 +27,9 @@ All notable changes to Quilt are documented here. The format is based on
   the reservation is known to belong to a different agent. Reservations made
   over MCP keep the previous behavior.
 - A denied claim reports how many minutes remain instead of a UTC timestamp.
+- Updated `web-tree-sitter` to 0.27.3 and moved the grammars to
+  `@vscode/tree-sitter-wasm`, with the C grammar shipped in the package. The same
+  ten languages are supported.
 
 ### Fixed
 
@@ -44,6 +47,7 @@ All notable changes to Quilt are documented here. The format is based on
 - A long shell call could be credited with a reserved file another agent wrote
   while it ran.
 - `commit --mine` no longer suggests claiming new files another actor reserved.
+- A Ruby class that defines `!=` was read as ending at that method.
 
 ## [0.6.3] - 2026-10-14
 

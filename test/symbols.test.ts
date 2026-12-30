@@ -156,6 +156,12 @@ test("Ruby: methods, classes, modules", () => {
   assert.equal(sym("m.rb", src, "M").kind, "class");
 });
 
+test("Ruby: a `!=` method does not end its class early", () => {
+  const src = "class D\n  def !=(o)\n    1\n  end\n  def go; end\nend\n";
+  const d = sym("d.rb", src, "D");
+  assert.deepEqual([d.startLine, d.endLine], [1, 6]);
+});
+
 test("Java: classes, interfaces, enums", () => {
   const src = "class Foo {\n  int m() { return 1; }\n}\n\ninterface Greet { void hi(); }\n\nenum Color { RED }\n";
   assert.equal(sym("Foo.java", src, "Foo").kind, "class");
