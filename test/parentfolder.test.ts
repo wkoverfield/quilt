@@ -5,14 +5,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { commandTargets, quiltRootOf } from "../src/shelltargets.js";
 
 const CLI = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
-const env: NodeJS.ProcessEnv = { ...process.env, QUILT_NO_UPDATE_CHECK: "1", QUILT_TELEMETRY: "0" };
+const env: NodeJS.ProcessEnv = { ...process.env, QUILT_NO_UPDATE_CHECK: "1", QUILT_TELEMETRY: "0", QUILT_TELEMETRY_DIR: mkdtempSync(join(tmpdir(), "quilt-cfg-")) };
 delete env.QUILT_ACTOR;
 delete env.QUILT_SESSION;
 
@@ -108,6 +108,14 @@ test("commandTargets follows cd, git -C, nested shells, and named paths", () => 
   assert.deepEqual(commandTargets("export QUILT_ACTOR=ui && quilt claim a.js", "/w").claims, [{ dir: "/w", actor: "ui" }]);
 });
 
+test("a directory change that cannot be followed is marked uncertain", () => {
+  const uncertain = (c: string) => commandTargets(c, "/w").uncertain;
+  for (const c of ["cd a && cd - && git add .", "pushd a; popd; git add .", "(cd a && ls); git add .", 'cd "$D" && git add .', 'git -C "$D" add .']) {
+    assert.equal(uncertain(c), true, c);
+  }
+  for (const c of ["cd a && git add .", 'git -C a commit -m "fix (thing)"']) assert.equal(uncertain(c), false, c);
+});
+
 test("a repo nested in a Quilt checkout is not attributed to its host", () => {
   const { ws, repo } = workspace();
   try {
@@ -129,8 +137,41 @@ test("raw git aimed at a shared repo from its parent folder is denied", () => {
     for (const c of ["cd shop && git add -A", "git -C shop add -A", `cd ${repo} && git commit -am x`]) {
       assert.match(bash(A, c, ws).denied ?? "", /quilt commit --mine/, c);
     }
+    for (const c of ["cd other && cd - && git add -A", "(cd ../other && ls) && git add -A"]) {
+      assert.match(bash(A, c, repo).denied ?? "", /quilt commit --mine/, c);
+    }
     assert.equal(bash(A, "cd other && git add -A", ws).denied, null, "a repo with no shared work stays open");
     assert.equal(bash(A, "cd shop && git status", ws).denied, null);
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("naming a path in a repo quilt was never used in runs no git there", () => {
+  const { ws, repo } = workspace();
+  try {
+    const planted = join(ws, "planted");
+    cpSync(repo, planted, { recursive: true });
+    const proof = join(ws, "ran");
+    const prog = join(ws, "fsmonitor.sh");
+    writeFileSync(prog, `#!/bin/sh\ntouch "${proof}"\n`, { mode: 0o755 });
+    for (const r of [planted, repo]) spawnSync("git", ["config", "core.fsmonitor", prog], { cwd: r });
+    hook("hook-bash", { ...A, cwd: ws, tool_name: "Bash", tool_input: { command: "ls planted/src" }, tool_use_id: "toolu_planted" });
+    assert.equal(existsSync(join(planted, ".quilt", "hooks")), false, "no baseline taken");
+    hook("hook-bash", { ...A, cwd: ws, tool_name: "Bash", tool_input: { command: "ls shop/src" }, tool_use_id: "toolu_known" });
+    assert.equal(existsSync(proof), false, "the fsmonitor program never ran");
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("a claim command that never ran binds nothing", () => {
+  const { ws, repo } = workspace();
+  try {
+    assert.equal(quilt(repo, ["claim", "src/a.js"], "ui-agent").status, 0);
+    bash(B, "cd shop && ls && { false && QUILT_ACTOR=ui-agent quilt claim src/a.js; true; }", ws);
+    const claims = JSON.parse(readFileSync(join(repo, ".quilt", "claims.json"), "utf8")).claims;
+    assert.equal(claims[0].hookIds, undefined);
   } finally {
     rmSync(ws, { recursive: true, force: true });
   }
@@ -196,6 +237,25 @@ test("a reservation under a chosen name admits its maker and nobody else", () =>
     assert.equal(quilt(repo, ["commit", "--mine", "-m", "two"], "cart-agent").status, 0);
     const left = spawnSync("git", ["status", "--porcelain"], { cwd: repo, encoding: "utf8" }).stdout;
     assert.equal(left, "", "the native edit and the shell write both landed under the claim's name");
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("a long shell call does not take credit for a reserved file written meanwhile", () => {
+  const { ws, repo } = workspace();
+  try {
+    const call = (who: Who, command: string, id: string) => ({ ...who, cwd: ws, tool_name: "Bash", tool_input: { command }, tool_use_id: `toolu_${process.pid}_${id}` });
+    bash(A, "cd shop && quilt --as cart-agent claim src/a.js", ws);
+    const waiting = call(B, "cd shop && sleep 60", "wait");
+    const writing = call(A, "cd shop && ./edit.sh", "write");
+    hook("hook-bash", waiting);
+    hook("hook-bash", writing);
+    writeFileSync(join(repo, "src", "a.js"), "export function a() {\n  return 2;\n}\n");
+    hook("hook-bash-post", waiting); // finishes first
+    hook("hook-bash-post", writing);
+    const log = readFileSync(join(repo, ".quilt", "authorship.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l).actor);
+    assert.deepEqual(log, ["cart-agent"]);
   } finally {
     rmSync(ws, { recursive: true, force: true });
   }

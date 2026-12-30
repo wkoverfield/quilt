@@ -5,13 +5,19 @@
 //
 // This reads the command, it does not run it: variables and substitutions are
 // not expanded, and a `cd` inside a subshell is treated as if it persisted.
+// Such commands are marked `uncertain`.
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { configDir } from "./telemetry.js";
 import { classifyTokens, shellSegments, type GitMutation } from "./gitguard.js";
 
 export interface CommandTargets {
+  /** The command changes directory in a way this reader cannot follow (`cd -`,
+   * `popd`, a subshell, an unexpanded variable). A mutation then has to be
+   * checked against every repo in `dirs`, not only the one it seems to run in. */
+  uncertain: boolean;
   /** Directories the command works in or names a path under, cwd first. */
   dirs: string[];
   /** Index-mutating git invocations and the directory each one runs in. */
@@ -42,10 +48,11 @@ function pathOf(token: string): string | null {
 }
 
 export function commandTargets(command: string, cwd: string): CommandTargets {
-  const out: CommandTargets = { dirs: [cwd], mutations: [], claims: [] };
+  const out: CommandTargets = { uncertain: false, dirs: [cwd], mutations: [], claims: [] };
   let budget = MAX_PATH_TOKENS;
 
   const walk = (text: string, start: string, depth: number): void => {
+    if (/[(`]\s*(?:cd|pushd)\b/.test(text)) out.uncertain = true;
     let dir = start;
     let exported: string | null = null;
     for (const tokens of shellSegments(text)) {
@@ -63,10 +70,16 @@ export function commandTargets(command: string, cwd: string): CommandTargets {
       const head = basename(tokens[i] ?? "");
       const rest = tokens.slice(i + 1);
 
+      if (head === "popd") {
+        out.uncertain = true;
+        continue;
+      }
       if (head === "cd" || head === "pushd") {
+        if (head === "pushd" || rest.includes("-")) out.uncertain = true;
         const arg = rest.find((t) => !t.startsWith("-"));
-        const next = expand(arg ?? homedir(), dir);
+        const next = rest.includes("-") ? null : expand(arg ?? homedir(), dir);
         if (next) out.dirs.push((dir = next));
+        else out.uncertain = true;
         continue;
       }
       if (SHELLS.has(head) && depth < 3) {
@@ -78,12 +91,17 @@ export function commandTargets(command: string, cwd: string): CommandTargets {
       }
 
       let at = dir;
+      const retarget = (to: string): void => {
+        const next = expand(to, at);
+        if (next) at = next;
+        else out.uncertain = true;
+      };
       const git = tokens.findIndex((t) => basename(t) === "git");
       if (git >= 0) {
         for (let j = git + 1; j < tokens.length && tokens[j]!.startsWith("-"); j++) {
           const t = tokens[j]!;
-          if (t === "-C" || t === "--work-tree") at = expand(tokens[++j] ?? "", at) ?? at;
-          else if (t.startsWith("--work-tree=")) at = expand(t.slice(12), at) ?? at;
+          if (t === "-C" || t === "--work-tree") retarget(tokens[++j] ?? "");
+          else if (t.startsWith("--work-tree=")) retarget(t.slice(12));
           else if (["-c", "--git-dir", "--namespace", "--exec-path"].includes(t)) j++;
         }
         if (at !== dir) out.dirs.push(at);
@@ -142,6 +160,46 @@ export function quiltRoots(paths: string[]): string[] {
   return [...roots];
 }
 
+// A directory carrying `.quilt/` is not proof the user set Quilt up there: an
+// unpacked archive can bring its own, along with a git config that runs programs
+// on `git status`. Merely naming a path must not run git inside such a tree, so
+// a repo reached that way has to be one where a quilt command was run before.
+
+const knownReposFile = (): string => join(configDir(), "repos.json");
+
+function knownRepos(): string[] {
+  try {
+    const list: unknown = JSON.parse(readFileSync(knownReposFile(), "utf8"));
+    return Array.isArray(list) ? list.filter((r): r is string => typeof r === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Remember the Quilt repo containing `dir` as one the user works in. */
+export function registerRepo(dir: string): void {
+  try {
+    const root = quiltRootOf(dir);
+    if (!root) return;
+    const known = knownRepos();
+    if (known.includes(root)) return;
+    mkdirSync(configDir(), { recursive: true });
+    const tmp = `${knownReposFile()}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify([...known.filter((r) => existsSync(r)), root], null, 2) + "\n");
+    renameSync(tmp, knownReposFile());
+  } catch {
+    /* best-effort: the repo stays reachable from inside it */
+  }
+}
+
+/** The repos a command may be coordinated in: the one it runs from, plus any
+ * registered repo it reaches into. */
+export function targetRoots(targets: CommandTargets, cwd: string): string[] {
+  const home = quiltRootOf(cwd);
+  const known = new Set(knownRepos());
+  return quiltRoots(targets.dirs).filter((root) => root === home || known.has(root));
+}
+
 // PostToolUse reports the cwd AFTER the command's own `cd`, so the relative
 // paths in the command can no longer be resolved. Pre leaves the repos it
 // resolved in a per-call note for Post.
@@ -153,18 +211,19 @@ function notePath(actorKey: string, invocationId: string): string {
 
 export function rememberRoots(actorKey: string, invocationId: string, roots: string[]): void {
   try {
-    writeFileSync(notePath(actorKey, invocationId), JSON.stringify(roots), { flag: "wx", mode: 0o600 });
+    writeFileSync(notePath(actorKey, invocationId), JSON.stringify({ at: Date.now(), roots }), { flag: "wx", mode: 0o600 });
   } catch {
     /* a note already exists for this call, or tmp is unwritable: Post falls back */
   }
 }
 
-/** The repos Pre resolved for this call, or null when there is no note. */
-export function recallRoots(actorKey: string, invocationId: string): string[] | null {
+/** The repos Pre resolved for this call and when, or null without a note. */
+export function recallRoots(actorKey: string, invocationId: string): { at: number; roots: string[] } | null {
   const p = notePath(actorKey, invocationId);
   try {
-    const roots: unknown = JSON.parse(readFileSync(p, "utf8"));
-    return Array.isArray(roots) ? roots.filter((r): r is string => typeof r === "string") : null;
+    const note = JSON.parse(readFileSync(p, "utf8")) as { at?: unknown; roots?: unknown };
+    if (typeof note.at !== "number" || !Array.isArray(note.roots)) return null;
+    return { at: note.at, roots: note.roots.filter((r): r is string => typeof r === "string") };
   } catch {
     return null;
   } finally {

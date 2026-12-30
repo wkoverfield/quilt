@@ -116,9 +116,10 @@ subagent out until it claims under that name itself.
 
 Hooks resolve the repo from the work, not from where the session started. Edits
 use the file's path. Shell commands use `cd`, `git -C`, nested `sh -c`, and the
-paths the command names, as well as the working directory. Variables other than
-`$HOME` are not expanded, so `cd "$DIR" && git add -A` from outside the repo is
-not seen.
+paths the command names, as well as the working directory. From outside a repo,
+a shell command is matched only to repos where a `quilt` command has been run
+before (kept in `~/.config/quilt/repos.json`). Variables other than `$HOME` are
+not expanded, so `cd "$DIR" && git add -A` from outside the repo is not seen.
 
 Sessions load hooks from the folder they START in. If you start sessions above
 your repos, either:

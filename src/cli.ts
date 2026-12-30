@@ -70,7 +70,7 @@ import {
 import { adoptClaimHolder, recordAuthorship, capturedBySelf, readAuthorship, settleCommittedAuthorship } from "./authorship.js";
 import type { ActiveContext } from "./session.js";
 import { repoRelative } from "./paths.js";
-import { commandTargets, quiltRootOf, quiltRoots, recallRoots, rememberRoots } from "./shelltargets.js";
+import { commandTargets, quiltRootOf, quiltRoots, recallRoots, registerRepo, rememberRoots, targetRoots } from "./shelltargets.js";
 import { buildCommitProvenance, readCommitProvenance } from "./provenance.js";
 import { VERSION } from "./version.js";
 import type { Actor, ActorType, Config, Session } from "./types.js";
@@ -259,6 +259,7 @@ function doInit(root: string): boolean {
   store.writeObserved({ files: {} });
   store.writeOwnership({ files: {}, conflicts: {} });
   store.appendLedger({ ts: nowIso(), type: "repo.initialized", repoRoot: root });
+  registerRepo(root);
   return true;
 }
 
@@ -651,6 +652,7 @@ program
     // first time the user could have read what is sent.
     const name = actionCommand.name();
     if (name.startsWith("hook-")) return;
+    registerRepo(process.cwd());
     if (name !== "setup") maybeSendHeartbeat();
     // The everyday staleness nudge rides the same entries, once a day, on
     // stderr so stdout stays parseable. setup/doctor/update print their own
@@ -2022,8 +2024,9 @@ async function runBashGuard(): Promise<void> {
   try {
     const input = parseBashHookInput(JSON.parse(await readStdin()));
     if (!input) return void process.exit(0);
-    const targets = commandTargets(input.command, input.cwd ?? process.cwd());
-    const stores = quiltRoots(targets.dirs).map((root) => new Store(root));
+    const cwd = input.cwd ?? process.cwd();
+    const targets = commandTargets(input.command, cwd);
+    const stores = targetRoots(targets, cwd).map((root) => new Store(root));
     if (stores.length === 0) return void process.exit(0);
 
     // The mutation each repo is about to see, keyed by root. Decide every
@@ -2031,7 +2034,8 @@ async function runBashGuard(): Promise<void> {
     const mutations = new Map<string, GitMutation>();
     for (const { dir, mutation } of targets.mutations) {
       const root = quiltRootOf(dir);
-      if (root && !mutations.has(root)) mutations.set(root, mutation);
+      const roots = targets.uncertain ? stores.map((s) => s.paths.repoRoot) : root ? [root] : [];
+      for (const r of roots) if (!mutations.has(r)) mutations.set(r, mutation);
     }
     for (const store of stores) {
       const mutation = mutations.get(store.paths.repoRoot);
@@ -2098,7 +2102,8 @@ async function runBashCapture(): Promise<void> {
     const input = parseBashHookInput(JSON.parse(await readStdin()));
     if (!input) return void process.exit(0);
     const cwd = input.cwd ?? process.cwd();
-    const roots = recallRoots(callerKey(input), input.invocationId) ?? quiltRoots([cwd]);
+    const note = recallRoots(callerKey(input), input.invocationId);
+    const roots = note?.roots ?? quiltRoots([cwd]);
     const stores = roots.map((root) => new Store(root)).filter((s) => s.initialized);
     if (stores.length === 0) return void process.exit(0);
     await initSymbols();
@@ -2109,8 +2114,8 @@ async function runBashCapture(): Promise<void> {
     for (const store of stores) {
       const actor = hookActor(store, input);
       if (!actor) continue;
-      if (actor.auto) {
-        for (const name of claimed) if (name !== actor.id) bindClaims(store, name, actor.id, Date.now());
+      if (actor.auto && note) {
+        for (const name of claimed) if (name !== actor.id) bindClaims(store, name, actor.id, note.at, Date.now());
       }
       const result = captureBashDelta(store, actor.id, input.invocationId, actor.auto);
       if (result.skipped) {
@@ -2331,6 +2336,14 @@ program
 // symbol parsing. `hook-bash-post` does (ownership keys are symbol-scoped) and
 // loads the grammars itself, only once it knows a Quilt repo is involved.
 const fastCommand = process.argv[2];
+if (fastCommand?.startsWith("hook-")) {
+  // Hooks run git unasked, so a repo's own config must not get to launch its
+  // fsmonitor program through them. Appended to any GIT_CONFIG_* already set.
+  const n = Number(process.env.GIT_CONFIG_COUNT) || 0;
+  process.env[`GIT_CONFIG_KEY_${n}`] = "core.fsmonitor";
+  process.env[`GIT_CONFIG_VALUE_${n}`] = "false";
+  process.env.GIT_CONFIG_COUNT = String(n + 1);
+}
 if (fastCommand === "hook-bash") {
   void runBashGuard();
 } else if (fastCommand === "hook-bash-post") {

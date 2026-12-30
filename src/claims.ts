@@ -880,12 +880,15 @@ export function claimHolders(
   return holders;
 }
 
-/** Record that the agent behind derived id `hookId` made `actorId`'s claims. */
-export function bindClaims(store: Store, actorId: string, hookId: string, now: number): void {
+/** Record that the agent behind derived id `hookId` made `actorId`'s claims.
+ * Only claims granted or renewed since `since` (the start of the claiming
+ * command) count: a `quilt claim` that never ran must not bind an older claim. */
+export function bindClaims(store: Store, actorId: string, hookId: string, since: number, now: number): void {
   store.withLock(() => {
     const file = store.readClaims();
     let changed = false;
     for (const c of file.claims) {
+      if ((c.renewedAt ?? 0) < since) continue;
       if (c.actor !== actorId || c.expiresAt <= now || c.hookIds?.includes(hookId)) continue;
       c.hookIds = [...(c.hookIds ?? []), hookId];
       changed = true;

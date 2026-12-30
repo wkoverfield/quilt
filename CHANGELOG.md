@@ -29,6 +29,8 @@ All notable changes to Quilt are documented here. The format is based on
   outside it (`cd repo && git add -A`, `git -C repo ...`).
 - Code written through the shell could be credited to whichever actor ran quilt
   next, because the capture hook recorded it without symbol scope.
+- A long shell call could be credited with a reserved file another agent wrote
+  while it ran.
 - `commit --mine` no longer suggests claiming new files another actor reserved.
 
 ## [0.6.3] - 2026-10-14
