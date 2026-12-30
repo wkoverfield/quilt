@@ -128,9 +128,36 @@ export function adoptClaimHolder(
   // silently re-authors a live agent's work (the misattribution is discovered
   // only at commit time). A dead holder's claim is instead reclaimed (or, if
   // it has uncommitted work to protect, the edit is denied loudly).
-  const holders = claimHolders(store, actor, path, symbols, Date.now(), { liveOnly: true });
+  //
+  // Hook-derived ids are unique per agent, which settles two cases outright:
+  // another derived id is another agent, and a claim stamped with the hook ids
+  // that made it belongs to those agents. Neither is adopted, so the edit is
+  // denied. A claim made over MCP carries no such evidence and stays adoptable.
+  const actors = store.readActors();
+  const isDerived = (id: string) => actors.some((a) => a.id === id && a.derived);
+  const derived = isDerived(actor);
+  const holders = claimHolders(store, actor, path, symbols, Date.now(), {
+    liveOnly: true,
+    hookId: derived ? actor : undefined,
+  });
   if (holders.size !== 1) return actor;
-  return [...holders][0]!;
+  const holder = [...holders][0]!;
+  return derived && isDerived(holder) ? actor : holder;
+}
+
+/** Symbols whose text differs between two versions of a file. */
+export function touchedByDelta(path: string, before: string, after: string): string[] {
+  const texts = (src: string) => {
+    const lines = src.split("\n");
+    const out = new Map<string, string>();
+    for (const s of parseSymbols(path, src)) {
+      out.set(s.name, (out.get(s.name) ?? "") + lines.slice(s.startLine - 1, s.endLine).join("\n"));
+    }
+    return out;
+  };
+  const a = texts(before);
+  const b = texts(after);
+  return [...new Set([...a.keys(), ...b.keys()])].filter((n) => a.get(n) !== b.get(n));
 }
 
 

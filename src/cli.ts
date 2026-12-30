@@ -28,7 +28,7 @@ import {
   telemetryEnabled,
   writeTelemetryConfig,
 } from "./telemetry.js";
-import { acquireClaims, acquireClaimsWait, releaseClaims, listClaims, claimLabel, pathsClaimedByOthers, pathsClaimedBySelf, pathsClaimedBySelfAny, othersHoldLiveClaims, pendingGrants, markGrantsNotified, waitersBehind } from "./claims.js";
+import { acquireClaims, acquireClaimsWait, bindClaims, releaseClaims, listClaims, claimLabel, pathsClaimedByOthers, pathsClaimedBySelf, pathsClaimedBySelfAny, othersHoldLiveClaims, pendingGrants, markGrantsNotified, waitersBehind } from "./claims.js";
 import { recordOutcome, takeOwnership } from "./outcomes.js";
 import { runMcpServer } from "./mcp.js";
 import { diagnose, probeMcpServer, type Check, type McpProbeResult } from "./doctor.js";
@@ -39,7 +39,7 @@ import {
   REFUSAL_EXIT,
   attributionCoverage,
   captureLooksDark,
-  classifyCommand,
+  type GitMutation,
   darkCaptureWarning,
   hooksDirFor,
   classifyTokens,
@@ -59,6 +59,7 @@ import {
   planSetup,
   applySetup,
   mergeHookSettings,
+  planUserSetup,
   appendCoordination,
   newToGit,
   planGitignore,
@@ -69,6 +70,7 @@ import {
 import { adoptClaimHolder, recordAuthorship, capturedBySelf, readAuthorship, settleCommittedAuthorship } from "./authorship.js";
 import type { ActiveContext } from "./session.js";
 import { repoRelative } from "./paths.js";
+import { commandTargets, quiltRootOf, quiltRoots, recallRoots, registerRepo, rememberRoots, targetRoots } from "./shelltargets.js";
 import { buildCommitProvenance, readCommitProvenance } from "./provenance.js";
 import { VERSION } from "./version.js";
 import type { Actor, ActorType, Config, Session } from "./types.js";
@@ -202,11 +204,50 @@ function hookActor(
     (input.sessionId ? sessionActorId(input.sessionId) : null);
   const id = explicit || derived;
   if (!id) return null;
-  if (!store.findActor(id)) {
-    store.upsertActor({ id, type: "agent", displayName: id.split("/").pop() ?? id, createdAt: nowIso() });
+  const known = store.findActor(id);
+  if (!known || (!explicit && !known.derived)) {
+    store.upsertActor({
+      id,
+      type: "agent",
+      displayName: id.split("/").pop() ?? id,
+      createdAt: nowIso(),
+      ...(explicit ? {} : { derived: true }),
+    });
   }
   return { id, auto: !explicit };
 }
+
+/**
+ * PostToolUse output telling an agent its derived id, once per checkout. The id
+ * exists only in the hook payload: without this the agent cannot know what to
+ * pass as QUILT_ACTOR, and `commit --mine` has nobody to commit for.
+ */
+function introduceActor(met: { store: Store; actor: { id: string; auto: boolean } }[]): void {
+  const notes: string[] = [];
+  for (const { store, actor } of met) {
+    if (!actor.auto) continue;
+    const known = store.findActor(actor.id);
+    if (!known || known.introduced) continue;
+    store.upsertActor({ ...known, introduced: true });
+    notes.push(
+      `Quilt coordinates the agents sharing the checkout at ${store.paths.repoRoot}. Your id there is ${actor.id}. ` +
+        `From inside that checkout, reserve files before you edit them: ` +
+        `QUILT_ACTOR=${actor.id} quilt claim <files> --intent "<why>". ` +
+        `Commit only your own lines: QUILT_ACTOR=${actor.id} quilt commit --mine -m "<message>". ` +
+        `Do not use git add or git commit there.`,
+    );
+  }
+  if (notes.length === 0) return;
+  process.stdout.write(
+    JSON.stringify({
+      hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: notes.join("\n") },
+    }) + "\n",
+  );
+}
+
+const NO_ACTOR =
+  "no active actor. Set QUILT_ACTOR=<id>. Your id is the one the Quilt hook reported after your first " +
+  "command or edit here; `quilt status` lists every id with work (or run `quilt start --actor <id>`).";
 
 /** Initialize Quilt's .quilt/ store. Returns false if it already existed. */
 function doInit(root: string): boolean {
@@ -218,6 +259,7 @@ function doInit(root: string): boolean {
   store.writeObserved({ files: {} });
   store.writeOwnership({ files: {}, conflicts: {} });
   store.appendLedger({ ts: nowIso(), type: "repo.initialized", repoRoot: root });
+  registerRepo(root);
   return true;
 }
 
@@ -610,6 +652,7 @@ program
     // first time the user could have read what is sent.
     const name = actionCommand.name();
     if (name.startsWith("hook-")) return;
+    registerRepo(process.cwd());
     if (name !== "setup") maybeSendHeartbeat();
     // The everyday staleness nudge rides the same entries, once a day, on
     // stderr so stdout stays parseable. setup/doctor/update print their own
@@ -670,8 +713,22 @@ program
   .description("Wire Quilt into this repo's agent orchestrator (.mcp.json + CLAUDE.md + capture hooks)")
   .option("--dry-run", "show what would change without writing")
   .option("--gitignore", "gitignore newly untracked config files; existing tracked config stays tracked")
+  .option("--global", "add the hooks to your Claude Code user settings, so sessions started in any folder load them")
   .action(async (opts) => {
     const dryRun = Boolean(opts.dryRun);
+    if (opts.global) {
+      const step = planUserSetup();
+      if (!dryRun) applySetup([step]);
+      printSetupStep(step, dryRun);
+      if (step.wired === false) process.exitCode = 1;
+      else if (!dryRun) {
+        process.stdout.write(
+          pc.dim("  The hooks do nothing outside repos where Quilt is initialized.\n") +
+            pc.dim("  Run `quilt setup` once in each repo you want coordinated.\n"),
+        );
+      }
+      return;
+    }
     const gitignore = Boolean(opts.gitignore);
     // Workspace shape: not a repo, but repos inside. Sessions start HERE (this
     // is where their hooks and instructions load from), so wire here + each
@@ -1075,7 +1132,7 @@ program
   .action((opts) => {
     const store = requireStore();
     const ctx = activeContext(store);
-    if (!ctx.actorId) fail("no active actor. Set QUILT_ACTOR=<id> (or run `quilt start --actor <id>`).");
+    if (!ctx.actorId) fail(NO_ACTOR);
     reconcile(store, ctx.actorId);
     const model = buildModel(store, ctx.actorId);
     const selection = selectOwned(model, store.paths.repoRoot, store.readOwnership(), ownershipSignals(store, ctx.actorId));
@@ -1138,7 +1195,7 @@ program
   .action((paths: string[], opts) => {
     const store = requireStore();
     const ctx = activeContext(store);
-    if (!ctx.actorId) fail("no active actor. Set QUILT_ACTOR=<id> (or run `quilt start --actor <id>`).");
+    if (!ctx.actorId) fail(NO_ACTOR);
     reconcile(store, ctx.actorId);
     const model = buildModel(store, ctx.actorId);
     const selection = selectOwned(model, store.paths.repoRoot, store.readOwnership(), {
@@ -1182,7 +1239,7 @@ program
     if (!opts.mine) fail("commit requires --mine in V0 (only owned-patch commits are supported).");
     let ctx = activeContext(store);
     if (!ctx.actorId) {
-      fail("no active actor. Set QUILT_ACTOR=<id> (or run `quilt start --actor <id>`).");
+      fail(NO_ACTOR);
     }
     requireUnambiguousMutation(store, ctx);
     if (!ctx.actor) {
@@ -1474,7 +1531,7 @@ program
       return;
     }
 
-    if (!ctx.actorId) fail("no active actor. Set QUILT_ACTOR=<id> (or run `quilt start --actor <id>`).");
+    if (!ctx.actorId) fail(NO_ACTOR);
     if (opts.wait !== undefined && opts.queue) fail("--wait and --queue are opposite strategies; pick one (block, or register and keep working).");
     // Validate --wait EAGERLY, not just when a target turns out to be held.
     // `--wait <seconds>` is an optional-value flag, so `claim a.ts --wait b.ts`
@@ -1591,7 +1648,7 @@ program
           }
           if (r.holderExpiresAt) {
             process.stdout.write(
-              pc.dim(`      their claim lapses ${new Date(r.holderExpiresAt).toISOString()} unless renewed\n`),
+              pc.dim(`      their claim lapses in ${Math.max(1, Math.ceil((r.holderExpiresAt - Date.now()) / 60_000))} min unless renewed\n`),
             );
           }
           if (!opts.queue) {
@@ -1621,7 +1678,7 @@ program
   .action((paths: string[]) => {
     const store = requireStore();
     const ctx = activeContext(store);
-    if (!ctx.actorId) fail("no active actor. Set QUILT_ACTOR=<id> (or run `quilt start --actor <id>`).");
+    if (!ctx.actorId) fail(NO_ACTOR);
     const r = releaseClaims(
       store,
       ctx.actorId!,
@@ -1940,12 +1997,20 @@ program
       const input = parseHookInput(raw);
       const store = input && hookStoreFor(input.path);
       const actor = store && input && hookActor(store, input);
-      if (store && input && actor) runHookPost(store, actor.id, input, actor.auto);
+      if (store && input && actor) {
+        runHookPost(store, actor.id, input, actor.auto);
+        introduceActor([{ store, actor }]);
+      }
     } catch {
       /* fail-open: skip capture */
     }
     process.exit(0);
   });
+
+/** Identifies the caller across the Pre and Post of one tool call. */
+function callerKey(input: { sessionId: string | null; agentId: string | null }): string {
+  return `${input.sessionId ?? ""}/${input.agentId ?? ""}`;
+}
 
 /**
  * PreToolUse guard for the Bash tool. Fires on every Bash call in a wired
@@ -1957,24 +2022,25 @@ program
  */
 async function runBashGuard(): Promise<void> {
   try {
-    const raw = JSON.parse(await readStdin());
-    const input = parseBashHookInput(raw);
+    const input = parseBashHookInput(JSON.parse(await readStdin()));
     if (!input) return void process.exit(0);
-    const root = repoRoot(input.cwd ?? process.cwd());
-    if (!root) return void process.exit(0);
-    const store = new Store(root);
-    if (!store.initialized) return void process.exit(0);
-    const actor = hookActor(store, input);
-    const mutation = classifyCommand(input.command);
-    if (!mutation) {
-      // Not a guarded git command, but the call may still WRITE files (heredoc,
-      // sed, a codegen script) — record the pre-call baseline so the Post hook
-      // can attribute whatever changes.
-      if (actor) writeBashBaseline(store, actor.id, input.invocationId);
-      return void process.exit(0);
+    const cwd = input.cwd ?? process.cwd();
+    const targets = commandTargets(input.command, cwd);
+    const stores = targetRoots(targets, cwd).map((root) => new Store(root));
+    if (stores.length === 0) return void process.exit(0);
+
+    // The mutation each repo is about to see, keyed by root. Decide every
+    // denial before writing any baseline: a denied command has no Post.
+    const mutations = new Map<string, GitMutation>();
+    for (const { dir, mutation } of targets.mutations) {
+      const root = quiltRootOf(dir);
+      const roots = targets.uncertain ? stores.map((s) => s.paths.repoRoot) : root ? [root] : [];
+      for (const r of roots) if (!mutations.has(r)) mutations.set(r, mutation);
     }
-    const actors = dirtyActors(store);
-    if (actors.length >= 2) {
+    for (const store of stores) {
+      const mutation = mutations.get(store.paths.repoRoot);
+      const actors = mutation ? dirtyActors(store) : [];
+      if (!mutation || actors.length < 2) continue;
       process.stdout.write(
         JSON.stringify({
           hookSpecificOutput: {
@@ -1984,15 +2050,22 @@ async function runBashGuard(): Promise<void> {
           },
         }) + "\n",
       );
-    } else {
-      if (mutation.destroysIndex) {
+      return void process.exit(0);
+    }
+
+    const warnings: string[] = [];
+    for (const store of stores) {
+      const actor = hookActor(store, input);
+      const mutation = mutations.get(store.paths.repoRoot);
+      if (mutation?.destroysIndex) {
         // Allowed through, but the command can discard staged state — leave a
         // write-tree anchor so even a solo actor's reset is recoverable.
         recordIndexSnapshot(store, `before allowed: git ${mutation.sub}`);
       }
-      // Allowed git can also rewrite worktree files (checkout -- restores,
-      // stash pop applies) — capture those like any other bash write.
+      // Any command may WRITE files (heredoc, sed, codegen, git checkout --) —
+      // record the pre-call baseline so Post can attribute whatever changes.
       if (actor) writeBashBaseline(store, actor.id, input.invocationId);
+      if (!mutation) continue;
       // The census counts ATTRIBUTED work. When the tree is dirty, several
       // actors are registered, and nothing is attributed, the count above is
       // blind, not clear — say so instead of standing down silently. Not a
@@ -2006,9 +2079,11 @@ async function runBashGuard(): Promise<void> {
           dirty: coverage.dirty,
           registeredActors: coverage.registeredActors,
         });
-        process.stdout.write(JSON.stringify({ systemMessage: darkCaptureWarning(coverage) }) + "\n");
+        warnings.push(darkCaptureWarning(coverage));
       }
     }
+    rememberRoots(callerKey(input), input.invocationId, stores.map((s) => s.paths.repoRoot));
+    if (warnings.length > 0) process.stdout.write(JSON.stringify({ systemMessage: warnings.join("\n") }) + "\n");
   } catch {
     /* fail-open: allow the command */
   }
@@ -2024,19 +2099,31 @@ async function runBashGuard(): Promise<void> {
  */
 async function runBashCapture(): Promise<void> {
   try {
-    const raw = JSON.parse(await readStdin());
-    const input = parseBashHookInput(raw);
+    const input = parseBashHookInput(JSON.parse(await readStdin()));
     if (!input) return void process.exit(0);
-    const root = repoRoot(input.cwd ?? process.cwd());
-    if (!root) return void process.exit(0);
-    const store = new Store(root);
-    if (!store.initialized) return void process.exit(0);
-    const actor = hookActor(store, input);
-    if (!actor) return void process.exit(0);
-    const result = captureBashDelta(store, actor.id, input.invocationId);
-    if (result.skipped) {
-      logGuardEvent(store, { type: "capture.skipped", actorId: actor.id, reason: result.skipped });
+    const cwd = input.cwd ?? process.cwd();
+    const note = recallRoots(callerKey(input), input.invocationId);
+    const roots = note?.roots ?? quiltRoots([cwd]);
+    const stores = roots.map((root) => new Store(root)).filter((s) => s.initialized);
+    if (stores.length === 0) return void process.exit(0);
+    await initSymbols();
+    const met: { store: Store; actor: { id: string; auto: boolean } }[] = [];
+    // Claim names set by the command's own QUILT_ACTOR. Directory-independent:
+    // a name only binds in repos where it actually holds a claim.
+    const claimed = new Set(commandTargets(input.command, cwd).claims.map((c) => c.actor));
+    for (const store of stores) {
+      const actor = hookActor(store, input);
+      if (!actor) continue;
+      if (actor.auto && note) {
+        for (const name of claimed) if (name !== actor.id) bindClaims(store, name, actor.id, note.at, Date.now());
+      }
+      const result = captureBashDelta(store, actor.id, input.invocationId, actor.auto);
+      if (result.skipped) {
+        logGuardEvent(store, { type: "capture.skipped", actorId: actor.id, reason: result.skipped });
+      }
+      met.push({ store, actor });
     }
+    introduceActor(met);
   } catch {
     /* fail-open: skip capture */
   }
@@ -2245,9 +2332,18 @@ program
   });
 
 // The git-guard commands short-circuit before commander and the grammars:
-// `hook-bash` fires on EVERY Bash tool call in a wired session, and none of the
-// three needs symbol parsing, so the hot path skips both entirely.
+// `hook-bash` fires on EVERY Bash tool call in a wired session and needs no
+// symbol parsing. `hook-bash-post` does (ownership keys are symbol-scoped) and
+// loads the grammars itself, only once it knows a Quilt repo is involved.
 const fastCommand = process.argv[2];
+if (fastCommand?.startsWith("hook-")) {
+  // Hooks run git unasked, so a repo's own config must not get to launch its
+  // fsmonitor program through them. Appended to any GIT_CONFIG_* already set.
+  const n = Number(process.env.GIT_CONFIG_COUNT) || 0;
+  process.env[`GIT_CONFIG_KEY_${n}`] = "core.fsmonitor";
+  process.env[`GIT_CONFIG_VALUE_${n}`] = "false";
+  process.env.GIT_CONFIG_COUNT = String(n + 1);
+}
 if (fastCommand === "hook-bash") {
   void runBashGuard();
 } else if (fastCommand === "hook-bash-post") {

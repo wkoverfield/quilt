@@ -863,6 +863,9 @@ export function claimHolders(
      * misattribution (discovered only at commit time, as "you don't own any
      * committable changes"). */
     liveOnly?: boolean;
+    /** Skip claims known to have been made by an agent other than this
+     * derived hook id. */
+    hookId?: string;
   } = {},
 ): Set<string> {
   const parsed = parseTarget(rawPath).path;
@@ -871,9 +874,27 @@ export function claimHolders(
   for (const c of listClaims(store, now)) {
     if (c.actor === actorId || !claimCoversPath(c, path)) continue;
     if (opts.liveOnly && claimLooksAbandoned(store, c, now)) continue;
+    if (opts.hookId && c.hookIds && !c.hookIds.includes(opts.hookId)) continue;
     if (c.dir || c.symbol === undefined || symbols.includes(c.symbol)) holders.add(c.actor);
   }
   return holders;
+}
+
+/** Record that the agent behind derived id `hookId` made `actorId`'s claims.
+ * Only claims granted or renewed since `since` (the start of the claiming
+ * command) count: a `quilt claim` that never ran must not bind an older claim. */
+export function bindClaims(store: Store, actorId: string, hookId: string, since: number, now: number): void {
+  store.withLock(() => {
+    const file = store.readClaims();
+    let changed = false;
+    for (const c of file.claims) {
+      if ((c.renewedAt ?? 0) < since) continue;
+      if (c.actor !== actorId || c.expiresAt <= now || c.hookIds?.includes(hookId)) continue;
+      c.hookIds = [...(c.hookIds ?? []), hookId];
+      changed = true;
+    }
+    if (changed) store.writeClaims(file);
+  });
 }
 
 /**

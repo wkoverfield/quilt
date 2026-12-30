@@ -62,6 +62,9 @@ Identity is automatic by default, with an explicit override:
   share their parent's session id but carry their own `agent_id`/`agent_type`
   in the payload, so each is captured under its own id, e.g.
   `code-reviewer-f7e8d9c0` — parallel subagents of one session never merge.
+  The id exists only in the hook payload, so after an agent's first command or
+  edit in a checkout the hook tells the agent what its id is. It passes that id
+  as `QUILT_ACTOR` on `quilt claim` and `quilt commit --mine`.
 - **MCP:** an unnamed tool call gets a per-connection id derived from the
   client's handshake name, e.g. `cursor-3fa2` or `codex-91bc`. Stdio servers are
   spawned per client process, so the id is stable for that agent's whole run.
@@ -103,11 +106,32 @@ the holder's intent, at the coordination point. Give agents explicit ids
 (`QUILT_ACTOR`, per-call `actor`) when you want strict denial semantics
 between them.
 
-Hooks resolve the repo from the FILE being edited, not from where the session
-started, so a session opened in a workspace directory above several repos
-captures each edit into the right repo. Run `quilt setup` at that workspace
-root once: it wires the root (where sessions load hooks from) and every repo
-inside.
+Two cases are never adopted, because the hooks can tell the agents apart: a
+claim held under another hook id, and a claim whose `quilt claim` command was
+seen coming from another agent (`QUILT_ACTOR=ui-agent quilt claim ...`). Those
+edits are denied. A claim made over MCP carries no hook id, so it stays
+adoptable. An agent working under a chosen name must therefore run its own
+`quilt claim`; a parent claiming by CLI on a subagent's behalf locks the
+subagent out until it claims under that name itself.
+
+Hooks resolve the repo from the work, not from where the session started. Edits
+use the file's path. Shell commands use `cd`, `git -C`, nested `sh -c`, and the
+paths the command names, as well as the working directory. From outside a repo,
+a shell command is matched only to repos where a `quilt` command has been run
+before (kept in `~/.config/quilt/repos.json`). Variables other than `$HOME` are
+not expanded, so `cd "$DIR" && git add -A` from outside the repo is not seen.
+
+Sessions load hooks from the folder they START in. If you start sessions above
+your repos, either:
+
+- run `quilt setup --global` once. It adds the hooks to your Claude Code user
+  settings, which load everywhere, and they do nothing in a repo where Quilt is
+  not initialized; or
+- run `quilt setup` at a workspace root that directly contains the repos. It
+  wires the root and every repo inside.
+
+A repo that also has the hooks in its own settings is fine: Claude Code runs an
+identical hook once.
 
 The hooks also need Quilt initialized in the repo (`quilt setup` does this, or run
 `quilt init` once). If the store isn't initialized, the hooks no-op silently
@@ -210,14 +234,25 @@ not. The MCP claim tools provide prevention across supported clients.
 You share this checkout with other agents. Quilt captures who changed what
 automatically:
 
-- Your edits are captured by the quilt hooks: nothing to call. Identity is
-  automatic (each session gets its own id), and every line you edit is
-  attributed to you as you write it. Claude Code hooks also deny edits into
-  claimed code. Codex hooks are capture-only, so use claim-aware MCP tools when
-  you need prevention there.
-- To commit only your lines, run `quilt commit --mine -m "<message>"` from
-  the shell. It works with or without the MCP server, and it leaves everyone
-  else's uncommitted work untouched. `quilt status` shows who owns what.
+- Your edits are captured by the quilt hooks: nothing to call. Every line you
+  edit is attributed to you as you write it, through the native Edit/Write
+  tools AND through Bash (heredocs, sed, patch, codegen scripts) alike.
+- YOUR ID: after your first command or edit in this checkout, the Claude Code
+  hook tells you your quilt id (e.g. `general-purpose-a3e45f17`). Use exactly
+  that id on every quilt command: `QUILT_ACTOR=<your id> quilt ...`. If your
+  process already has QUILT_ACTOR set, that is your id and no prefix is needed.
+  Each agent, including each subagent, has its own. Never use another agent's.
+- RESERVE files before you edit them, naming every file you will touch:
+  `QUILT_ACTOR=<your id> quilt claim src/auth.ts --intent "<why>"`. A
+  reservation is what keeps other agents out: Claude Code hooks deny their
+  edits to it. Codex hooks are capture-only, so use the claim-aware MCP tools
+  when you need prevention there. If a file is already held, wait for it with
+  `--wait` or work elsewhere. Do not edit around it.
+- COMMIT only your lines: `QUILT_ACTOR=<your id> quilt commit --mine -m
+  "<message>"`. It leaves everyone else's uncommitted work untouched and
+  releases your reservations on the committed files. Commit as soon as your own
+  change is ready. Do not wait for other agents to commit first. `quilt status`
+  shows who owns what.
 - The quilt MCP tools (claim, commit_mine, get_status, ...) are an optional
   prevention layer, available when the quilt MCP server is connected and
   approved in your client. If the quilt tools are NOT in your MCP list you
@@ -226,14 +261,8 @@ automatically:
 
 Optional, when the quilt MCP tools are connected:
 
-- If you are one of SEVERAL subagents sharing one process or MCP connection,
-  pick a stable id, your role or task name (e.g. `auth-agent`), and pass it
-  as `actor` on every quilt call, since a shared connection can't tell you
-  apart automatically.
-- `claim` what you're about to change BEFORE editing when you edit via
-  bash/scripts/codegen (capture can't see those), or when you want the code
-  protected from other actors while you work. Pass a short `intent`, the why
-  (your ticket/task); it's shown to anyone you block, so they can reconcile.
+- Pass your id as `actor` on every quilt MCP call. A connection shared by
+  several subagents cannot tell them apart.
 - If your claim is denied, another agent holds that code and is mid-change. The
   response carries their `holderIntent`. Use it instead of forcing your change
   through: if they're already doing your change, drop yours; if it's compatible,

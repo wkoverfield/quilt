@@ -8,7 +8,7 @@
 // changes" is the tell that capture isn't flowing.
 import { spawn } from "node:child_process";
 import { relative } from "node:path";
-import { detect, codexHooksTrusted } from "./onboard.js";
+import { detect, codexHooksTrusted, userHooksWired } from "./onboard.js";
 import { attributionCoverage, captureLooksDark, hooksDirFor, preCommitCurrent, preCommitInstalled } from "./gitguard.js";
 import { readAuthorship, readCheckpoint } from "./authorship.js";
 import { watcherRunning } from "./watch.js";
@@ -144,6 +144,7 @@ export function diagnose(store: Store, opts: DiagnoseOptions = {}): DoctorReport
   checks.push({ label: "Quilt", status: "ok", detail: "initialized (.quilt/)" });
 
   const d = detect(root);
+  const userWired = userHooksWired();
   if (d.orchestrator) {
     checks.push({ label: "Orchestrator", status: "ok", detail: `detected ${d.orchestrator}` });
   } else {
@@ -191,7 +192,9 @@ export function diagnose(store: Store, opts: DiagnoseOptions = {}): DoctorReport
   }
 
   checks.push(
-    d.hooksWired
+    userWired
+      ? { label: "Capture hooks", status: "ok", detail: "Edit/Write hooks in the Claude Code user settings" }
+      : d.hooksWired
       ? { label: "Capture hooks", status: "ok", detail: "Edit/Write hooks in .claude/settings.json" }
       : {
           label: "Capture hooks",
@@ -205,7 +208,9 @@ export function diagnose(store: Store, opts: DiagnoseOptions = {}): DoctorReport
   // on the shared index across every actor's staging. Two layers, checked
   // separately so a re-clone (which wipes .git/hooks) is called out precisely.
   checks.push(
-    d.bashGuardWired
+    userWired
+      ? { label: "Raw-git guard", status: "ok", detail: "Bash hook pair in the Claude Code user settings" }
+      : d.bashGuardWired
       ? { label: "Raw-git guard", status: "ok", detail: "Bash hook pair (guard + write capture) in .claude/settings.json" }
       : {
           label: "Raw-git guard",
@@ -324,7 +329,7 @@ export function diagnose(store: Store, opts: DiagnoseOptions = {}): DoctorReport
     // shell — including right after `quilt setup`, whose own config files show as
     // uncommitted — that's expected, so stay at info rather than cry wolf.
     checks.push(
-      changed > 0 && d.hooksWired && actor
+      changed > 0 && (d.hooksWired || userWired) && actor
         ? {
             label: "Capture",
             status: "warn",

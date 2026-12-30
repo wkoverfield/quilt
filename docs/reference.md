@@ -9,6 +9,7 @@ agents, see [orchestrators.md](orchestrators.md).
 | Command | Purpose |
 | --- | --- |
 | `quilt init` | Initialize `.quilt/` in the repo. |
+| `quilt setup --global [--dry-run]` | Add the capture hooks and raw-git guard to your Claude Code user settings (`$CLAUDE_CONFIG_DIR/settings.json`, default `~/.claude/settings.json`), so sessions started in any folder load them. Additive and idempotent. The hooks do nothing in repos where Quilt is not initialized. |
 | `quilt setup [--dry-run] [--gitignore]` | Wire Quilt into the repo's orchestrator (or, run from a non-repo directory that contains repos, wire that whole workspace: hooks + snippet at the root, full wiring in each child repo): the shared MCP server in `.mcp.json` (and `.cursor/mcp.json` when a `.cursor/` dir exists), the coordination snippet in `CLAUDE.md` (and an existing `AGENTS.md`), the native-edit capture hooks and the raw-git guard in `.claude/settings.json`, and the pre-commit guard in `.git/hooks/pre-commit` (all idempotent; the pre-commit hook is re-verified every run since re-clones wipe `.git/hooks`). Setup then lists any of these files that git neither tracks nor ignores, since a later `git add -A` would sweep them into a commit; it says so more loudly when `gh` reports the repo public. Commit them to share the wiring (the default), or pass `--gitignore` to ignore newly untracked config. Existing tracked config remains tracked, and setup names any tracked files it changes. |
 | `quilt config author.email [email]` | Read or set the repository-default Git author email. Actor names remain distinct. |
 | `quilt start --actor <id> [--type human\|agent\|bot] [--name <n>] [--email <e>]` | Start a session for an actor. Optional — agents are auto-named per session/connection, and `QUILT_ACTOR=<id>` pins a stable id without a session. Scopes only the CLI commands run in your terminal; it never binds other agents' captured edits (the pointer is checkout-global, capture identity is per-edit). |
@@ -142,7 +143,8 @@ keeps the raw path from racing it. Two layers:
   `reset`, `stash` except `list`/`show`, `rm`, `mv`, `update-index`,
   `read-tree`, `restore --staged`, `apply --cached`, `checkout -- <paths>`)
   are denied while two or more actors have uncommitted attributed work,
-  including when wrapped in `sh -c`, `xargs`, or backticks. With zero or one
+  including when wrapped in `sh -c`, `xargs`, or backticks, and when aimed at
+  the repo from outside it (`cd repo && ...`, `git -C repo ...`). With zero or one
   such actor the command runs unguarded; before an allowed `reset`/`stash` the
   index is snapshotted (see `quilt snapshots`). Read-only git, dry-run
   previews, and branch switching are never touched.

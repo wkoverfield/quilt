@@ -46,7 +46,7 @@ const ephemeralAnonymousId = randomUUID();
 export const HEARTBEAT_TTL_MS = 24 * 60 * 60 * 1000;
 
 /** Config dir override for tests; XDG-respecting default otherwise. */
-function configDir(): string {
+export function configDir(): string {
   if (process.env.QUILT_TELEMETRY_DIR) return process.env.QUILT_TELEMETRY_DIR;
   const xdg = process.env.XDG_CONFIG_HOME;
   return join(xdg && xdg.trim() !== "" ? xdg : join(homedir(), ".config"), "quilt");

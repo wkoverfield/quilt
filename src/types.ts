@@ -6,6 +6,10 @@ export interface Actor {
   displayName: string;
   email?: string;
   createdAt: string;
+  /** Set on ids a hook derived from its payload, as opposed to chosen names. */
+  derived?: boolean;
+  /** Set once this derived actor has been told its name in this checkout. */
+  introduced?: boolean;
 }
 
 export type SessionStatus = "active" | "ended";
@@ -119,6 +123,9 @@ export interface Claim {
    * output file list in advance. */
   dir?: boolean;
   actor: string;
+  /** Derived hook ids seen making this claim under a chosen name. When set,
+   * only these ids edit as the holder; absent (an MCP claim) means unknown. */
+  hookIds?: string[];
   session: string | null;
   acquiredAt: string;
   /** epoch ms; the claim is ignored once now > expiresAt. */
