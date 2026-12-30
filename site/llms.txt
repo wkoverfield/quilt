@@ -1,6 +1,6 @@
 # Quilt
 
-> Quilt is a command-line tool that tracks which agent wrote which lines in a shared Git checkout, so multiple AI coding agents can work in one repo at once and each commits only its own changes. Actor-owned patches for Git: per-line attribution, symbol-level claims, collision prevention, and a live fleet dashboard. Local-first (all state in a `.quilt/` sidecar), MIT licensed, POSIX (macOS/Linux), Node 20+.
+> Quilt is a command-line tool that tracks which agent wrote which lines in a shared Git checkout, so multiple AI coding agents can work in one repo at once and each commits only its own changes. Actor-owned patches for Git: per-line attribution, symbol-level claims, collision prevention, and a live fleet dashboard. Local-first (all state in a `.quilt/` sidecar), MIT licensed, POSIX (macOS/Linux), Node 22.12+.
 
 Install: `npm install -g @quilt-dev/cli && quilt setup` (wires capture hooks and an MCP server into the repo; agents are named automatically per session/connection).
 
