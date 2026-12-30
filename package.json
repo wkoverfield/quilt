@@ -32,7 +32,7 @@
     "dev": "tsx src/cli.ts",
     "start": "node dist/cli.js",
     "check:release": "node scripts/check-release-version.mjs",
-    "test": "npm run check:release && npm run build && QUILT_CODEX_DIR=$PWD/.no-codex-in-tests QUILT_NO_UPDATE_CHECK=1 node --import tsx --test test/*.test.ts",
+    "test": "npm run check:release && npm run build && QUILT_CODEX_DIR=$PWD/.no-codex-in-tests CLAUDE_CONFIG_DIR=$PWD/.no-claude-in-tests QUILT_NO_UPDATE_CHECK=1 node --import tsx --test test/*.test.ts",
     "bench": "npm run build && node --import tsx bench/run.ts",
     "prepublishOnly": "npm run check:release && npm run build"
   },

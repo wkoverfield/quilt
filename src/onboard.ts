@@ -32,6 +32,39 @@ export const CODEX_HOOK_MATCHER = "apply_patch";
 export function codexDir(): string {
   return process.env.QUILT_CODEX_DIR || join(homedir(), ".codex");
 }
+/** Claude Code's user-level config directory. */
+export function claudeDir(): string {
+  return process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+}
+/** User settings load for EVERY session, wherever it starts. Project settings
+ * load only for sessions started in that project. */
+export function userSettingsPath(): string {
+  return join(claudeDir(), "settings.json");
+}
+/** Are all four hooks in the user settings? */
+export function userHooksWired(): boolean {
+  const content = safeRead(userSettingsPath());
+  return settingsHasQuiltHooks(content) && settingsHasBashGuard(content).pair;
+}
+
+/** Plan `quilt setup --global`: the same hooks, in the user settings. */
+export function planUserSetup(): SetupStep {
+  const path = userSettingsPath();
+  const existing = existsSync(path) ? readFileSync(path, "utf8") : null;
+  const merged = mergeHookSettings(existing);
+  if (merged.error) {
+    return { file: path, action: "skip", detail: `left untouched (${merged.error}) — add the quilt hooks by hand`, path, wired: false };
+  }
+  if (!merged.changed) return { file: path, action: "skip", detail: "capture hooks already present", path };
+  return {
+    file: path,
+    action: existing === null ? "create" : "update",
+    detail: "add the capture hooks and raw-git guard for every session",
+    content: merged.content,
+    path,
+  };
+}
+
 export function codexHooksPath(): string {
   return join(codexDir(), "hooks.json");
 }
@@ -44,7 +77,7 @@ export function codexHooksPath(): string {
  * no-opped forever, freezing whatever framing it first shipped with.
  * Bump the version whenever COORDINATION_BLOCK's content changes.
  */
-export const COORDINATION_VERSION = 5;
+export const COORDINATION_VERSION = 6;
 export const COORDINATION_MARKER = `<!-- quilt:coordination v${COORDINATION_VERSION} -->`;
 /** Closes the block so a future refresh can replace exactly the marked region. */
 export const COORDINATION_END_MARKER = "<!-- /quilt:coordination -->";
@@ -64,15 +97,25 @@ export const COORDINATION_BLOCK = `${COORDINATION_MARKER}
 You share this checkout with other agents. Quilt captures who changed what
 automatically:
 
-- Your edits are captured by the quilt hooks: nothing to call. Identity is
-  automatic (each session gets its own id), and every line you edit is
-  attributed to you as you write it — native Edit/Write tools AND file writes
-  made through Bash (heredocs, sed, patch, codegen scripts) alike. Claude Code
-  hooks also deny edits into claimed code. Codex hooks are capture-only, so
-  use claim-aware MCP tools when you need prevention there.
-- To commit only your lines, run \`quilt commit --mine -m "<message>"\` from
-  the shell. It works with or without the MCP server, and it leaves everyone
-  else's uncommitted work untouched. \`quilt status\` shows who owns what.
+- Your edits are captured by the quilt hooks: nothing to call. Every line you
+  edit is attributed to you as you write it, through the native Edit/Write
+  tools AND through Bash (heredocs, sed, patch, codegen scripts) alike.
+- YOUR ID: after your first command or edit in this checkout, the Claude Code
+  hook tells you your quilt id (e.g. \`general-purpose-a3e45f17\`). Use exactly
+  that id on every quilt command: \`QUILT_ACTOR=<your id> quilt ...\`. If your
+  process already has QUILT_ACTOR set, that is your id and no prefix is needed.
+  Each agent, including each subagent, has its own. Never use another agent's.
+- RESERVE files before you edit them, naming every file you will touch:
+  \`QUILT_ACTOR=<your id> quilt claim src/auth.ts --intent "<why>"\`. A
+  reservation is what keeps other agents out: Claude Code hooks deny their
+  edits to it. Codex hooks are capture-only, so use the claim-aware MCP tools
+  when you need prevention there. If a file is already held, wait for it with
+  \`--wait\` or work elsewhere. Do not edit around it.
+- COMMIT only your lines: \`QUILT_ACTOR=<your id> quilt commit --mine -m
+  "<message>"\`. It leaves everyone else's uncommitted work untouched and
+  releases your reservations on the committed files. Commit as soon as your own
+  change is ready. Do not wait for other agents to commit first. \`quilt status\`
+  shows who owns what.
 - Do NOT use raw \`git add\`/\`git commit\`/\`git reset\`: the git index is
   SHARED across every actor in this checkout, so raw staging can commit or
   destroy other actors' in-flight work. While several actors have uncommitted
@@ -89,14 +132,9 @@ automatically:
 Optional, when the quilt MCP tools are connected (CLI equivalents in
 parentheses):
 
-- Identity is automatic, but if you are one of SEVERAL subagents sharing one
-  process or MCP connection, pick a stable id, your role or task name (e.g.
-  \`auth-agent\`), and pass it as \`actor\` on every quilt call, since a
-  shared connection cannot tell you apart automatically.
-- CLAIM before editing when you want the code protected from other actors
-  while you work (bash-made writes are captured and attributed automatically,
-  but capture is attribution, not reservation: a claim is what makes other
-  actors stay off the code). Claim WHOLE FILES (\`src/auth.ts\`) or a directory for
+- Pass your id as \`actor\` on every quilt MCP call. A connection shared by
+  several subagents cannot tell them apart.
+- Claim WHOLE FILES (\`src/auth.ts\`) or a directory for
   codegen (\`convex/_generated/\`); use \`path#symbol\` only to share one
   file with another actor (pass \`creating: true\` if the symbol does not
   exist yet). Always pass a short intent, the why (your ticket/task); it is

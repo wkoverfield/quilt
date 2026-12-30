@@ -4,6 +4,33 @@ All notable changes to Quilt are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and the project aims to follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `quilt setup --global` adds the hooks to the Claude Code user settings, so
+  they load for sessions started in any folder. `quilt doctor` recognizes them.
+- The hooks tell each agent its own quilt id after its first command or edit in
+  a checkout, so it can pass `QUILT_ACTOR` to `quilt claim` and
+  `quilt commit --mine`.
+
+### Changed
+
+- The coordination snippet (v6) teaches one flow: use your own id, reserve
+  files, commit your lines. Re-run `quilt setup` to refresh it.
+- An edit under a hook-derived id is denied, not credited to the holder, when
+  the reservation is known to belong to a different agent. Reservations made
+  over MCP keep the previous behavior.
+- A denied claim reports how many minutes remain instead of a UTC timestamp.
+
+### Fixed
+
+- The raw-git guard and shell-write capture missed commands aimed at a repo from
+  outside it (`cd repo && git add -A`, `git -C repo ...`).
+- Code written through the shell could be credited to whichever actor ran quilt
+  next, because the capture hook recorded it without symbol scope.
+- `commit --mine` no longer suggests claiming new files another actor reserved.
+
 ## [0.6.3] - 2026-10-14
 
 ### Security

@@ -321,7 +321,9 @@ export function selectOwned(
       !(claimedAny?.(file.path) ?? false) &&
       !(opts.pathCapturedBySelf?.(file.path) ?? false);
     if (inferenceOnlyNewFile && !(opts.includeMixed ?? false)) {
-      skippedUnowned.push(file.path);
+      // A file another actor reserved is theirs; suggesting it be claimed or
+      // included would invite the sweep this list exists to prevent.
+      if (!opts.pathClaimedByOther?.(file.path)) skippedUnowned.push(file.path);
       continue;
     }
     const includeMixedHere =

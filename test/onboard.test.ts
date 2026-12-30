@@ -80,12 +80,13 @@ test("appendCoordination creates content with the marker when none exists", () =
   }
   // Capture leads, while the prevention boundary stays honest per client.
   assert.ok(r.content.includes("quilt commit --mine"), "the CLI commit path is taught");
+  assert.ok(r.content.includes("QUILT_ACTOR=<your id> quilt claim"), "commands carry the agent's own id");
   assert.ok(r.content.includes("captured by the quilt hooks"), "leads with automatic capture");
   assert.ok(r.content.includes("Codex hooks are capture-only"), "states the Codex enforcement boundary");
   assert.ok(/NOT in your MCP list[\s\S]*still keep capture and attribution/.test(r.content), "says what remains without MCP tools");
   assert.ok(
-    r.content.indexOf("captured by the quilt hooks") < r.content.indexOf("CLAIM before editing"),
-    "hooks lead, claims are the optional-advanced section",
+    r.content.indexOf("captured by the quilt hooks") < r.content.indexOf("RESERVE files before you edit"),
+    "hooks lead, reservations follow",
   );
 });
 
