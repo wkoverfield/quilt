@@ -104,6 +104,7 @@ test("commandTargets follows cd, git -C, nested shells, and named paths", () => 
   assert.ok(dirs("echo hi >/r/src/f.js").includes("/r/src/f.js"));
   assert.ok(!dirs("curl https://example.com/a").some((d) => d.includes("example.com")));
   assert.deepEqual(commandTargets("cd shop && QUILT_ACTOR=ui quilt claim a.js", "/w").claims, [{ dir: "/w/shop", actor: "ui" }]);
+  assert.deepEqual(commandTargets("cd shop && quilt --as ui claim a.js", "/w").claims, [{ dir: "/w/shop", actor: "ui" }]);
   assert.deepEqual(commandTargets("export QUILT_ACTOR=ui && quilt claim a.js", "/w").claims, [{ dir: "/w", actor: "ui" }]);
 });
 

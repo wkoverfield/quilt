@@ -92,7 +92,10 @@ export function commandTargets(command: string, cwd: string): CommandTargets {
       if (mutation) out.mutations.push({ dir: at, mutation });
 
       if (head === "quilt" && rest.includes("claim")) {
-        if (actor && !actor.includes("$")) out.claims.push({ dir, actor });
+        const as = rest.indexOf("--as");
+        // Same precedence as the CLI: the QUILT_ACTOR env var beats --as.
+        const name = actor ?? (as >= 0 ? rest[as + 1] : rest.find((t) => t.startsWith("--as="))?.slice(5));
+        if (name && !name.includes("$")) out.claims.push({ dir, actor: name });
       }
 
       for (const t of tokens) {
