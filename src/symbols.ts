@@ -355,6 +355,11 @@ export function canParse(path: string): boolean {
   return ready && ext(path) in GRAMMAR_BY_EXT;
 }
 
+/** Have the grammars loaded? Line keys carry their symbol only once they have. */
+export function symbolsReady(): boolean {
+  return ready;
+}
+
 /** The nearest name within a small edit distance (<= 2), or null — the
  * "did you mean" suggestion for a typo'd symbol claim. */
 export function closestName(target: string, names: string[]): string | null {

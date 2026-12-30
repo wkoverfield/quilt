@@ -116,8 +116,9 @@ claude               # terminal 4
 
 Start sessions from a directory that holds several repos? Run `quilt setup`
 there instead: it wires the workspace root and every repo inside, and each
-edit is captured into the repo its file belongs to. If your repos sit deeper
-than that, run `quilt setup --global` once so every session loads the hooks.
+edit is captured into the repo its file belongs to. To start sessions from
+anywhere else, say yes when `quilt setup` offers to load the hooks for every
+session (or run `quilt setup --global` once).
 
 Nothing else. No `QUILT_ACTOR`, no per-terminal ceremony, nothing to approve:
 the capture hooks attribute every edit to its session automatically. Watch it

@@ -23,8 +23,11 @@ import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { foldedAuthorship } from "./authorship.js";
-import { changedPaths, git } from "./git.js";
-import type { Store } from "./state.js";
+import { looksBinary } from "./diff.js";
+import { changedLineSets, readWorktree } from "./engine.js";
+import { changedPaths, git, headBlobs } from "./git.js";
+import { Store } from "./state.js";
+import { keyText, symbolsReady } from "./symbols.js";
 
 /** A normalized Pre/PostToolUse payload for the Bash tool. */
 export interface BashHookInput {
@@ -70,6 +73,12 @@ export function parseBashHookInput(raw: unknown): BashHookInput | null {
 // Command classification
 // ---------------------------------------------------------------------------
 
+/** Words that may precede the command word: wrappers and shell keywords. */
+export const COMMAND_PREFIXES = new Set([
+  "env", "command", "nohup", "time", "sudo",
+  "do", "then", "else", "elif", "if", "while", "until", "!", "{",
+]);
+
 /** Shell operators that end one simple command and start another. */
 const OPERATORS = new Set(["&&", "||", ";", "|", "&", "\n"]);
 
@@ -80,9 +89,14 @@ const OPERATORS = new Set(["&&", "||", ";", "|", "&", "\n"]);
  * words are kept as literal token text. That errs toward seeing MORE git than
  * the shell would run (a `git add` inside `$()` still classifies), which for a
  * guard is the safe direction.
+ *
+ * Heredoc bodies are data, not commands, and go to `onHeredoc`. A body on a line
+ * that also names a shell (`bash <<EOF`, `cat <<EOF | sh`) is segmented as code.
  */
-export function shellSegments(command: string): string[][] {
+export function shellSegments(command: string, onHeredoc?: (body: string) => void): string[][] {
   const segments: string[][] = [];
+  const heredocs: { end: string; tabs: boolean }[] = [];
+  let lineStart = 0;
   let tokens: string[] = [];
   let word = "";
   let quote: '"' | "'" | null = null;
@@ -129,6 +143,41 @@ export function shellSegments(command: string): string[][] {
       word += command[++i];
       continue;
     }
+    if (c === "<" && command[i + 1] === "<") {
+      if (command[i + 2] === "<") {
+        word += "<<<"; // a here-string, not a heredoc
+        i += 2;
+        continue;
+      }
+      const m = /^<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([^\s;&|<>()'"]+))/.exec(command.slice(i, i + 256));
+      if (m) {
+        endWord();
+        heredocs.push({ end: (m[2] ?? m[3] ?? m[4])!, tabs: m[1] === "-" });
+        i += m[0].length - 1;
+        continue;
+      }
+    }
+    if (c === "\n" && heredocs.length > 0) {
+      endSegment();
+      const runsShell = /(?:^|[\s;&|(])(?:\S*\/)?(?:sh|bash|zsh|dash)(?=[\s;&|<)]|$)/.test(command.slice(lineStart, i));
+      let at = i + 1;
+      for (const { end, tabs } of heredocs.splice(0)) {
+        const body: string[] = [];
+        while (at < command.length) {
+          const eol = command.indexOf("\n", at);
+          const line = command.slice(at, eol < 0 ? undefined : eol);
+          at = eol < 0 ? command.length : eol + 1;
+          if ((tabs ? line.replace(/^\t+/, "") : line) === end) break;
+          body.push(line);
+        }
+        if (runsShell) segments.push(...shellSegments(body.join("\n"), onHeredoc));
+        else onHeredoc?.(body.join("\n"));
+      }
+      lineStart = at;
+      i = at - 1;
+      continue;
+    }
+    if (c === "\n") lineStart = i + 1;
     if (c === "\n" || c === ";" || c === "&" || c === "|") {
       // Coalesce && and || into one operator; either way the segment ends.
       endSegment();
@@ -191,7 +240,7 @@ export function classifyTokens(tokens: string[]): GitMutation | null {
   // Skip leading env assignments (FOO=bar git ...) and benign wrappers.
   while (i < tokens.length) {
     const t = tokens[i] ?? "";
-    if (!(/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) || t === "env" || t === "command" || t === "nohup" || t === "time" || t === "sudo")) break;
+    if (!(/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) || COMMAND_PREFIXES.has(t))) break;
     i++;
   }
   const head = tokens[i];
@@ -275,26 +324,60 @@ export function classifyCommand(command: string): GitMutation | null {
  * Distinct actors with attributed work on paths git currently sees as dirty.
  * Reads ownership + the authorship fold and intersects with `git status` — no
  * reconcile, so it is cheap enough for a hook and never takes the store lock.
- * The git-status intersection is what keeps stale attribution (from work since
- * committed or reverted) from counting: a path that is clean in git cannot
- * hold anyone's dirty lines, whatever the state files still say.
+ * The state files keep attribution for lines since committed or reverted, so an
+ * actor counts only while a line it is recorded for is still in the diff.
  */
 export function dirtyActors(store: Store): string[] {
-  const dirty = new Set(changedPaths(store.paths.repoRoot));
-  if (dirty.size === 0) return [];
-  const actors = new Set<string>();
-  const ownership = store.readOwnership();
-  for (const [path, file] of Object.entries(ownership.files)) {
-    if (!dirty.has(path)) continue;
-    for (const side of [file.added, file.removed]) {
-      for (const actor of Object.values(side)) actors.add(actor);
-    }
+  const paths = changedPaths(store.paths.repoRoot);
+  return [...new Set([...uncommittedActors(store, paths).values()].flat())].sort();
+}
+
+/** Who has uncommitted lines in each of `paths`. Await initSymbols() first:
+ * without the grammars, lines are matched by text alone and may over-count. */
+function uncommittedActors(store: Store, paths: string[]): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  if (paths.length === 0) return out;
+  const wanted = new Set(paths);
+  // path -> [actor, line key] pairs per side of the diff
+  const recorded = new Map<string, { added: [string, string][]; removed: [string, string][] }>();
+  const at = (path: string) => {
+    let r = recorded.get(path);
+    if (!r) recorded.set(path, (r = { added: [], removed: [] }));
+    return r;
+  };
+  for (const [path, file] of Object.entries(store.readOwnership().files)) {
+    if (!wanted.has(path)) continue;
+    for (const [key, actor] of Object.entries(file.added)) at(path).added.push([actor, key]);
+    for (const [key, actor] of Object.entries(file.removed)) at(path).removed.push([actor, key]);
   }
   for (const [path, byKey] of foldedAuthorship(store)) {
-    if (!dirty.has(path)) continue;
-    for (const actor of byKey.values()) actors.add(actor);
+    if (!wanted.has(path)) continue;
+    for (const [key, actor] of byKey) at(path).added.push([actor, key]);
   }
-  return [...actors].sort();
+  const heads = headBlobs(store.paths.repoRoot, [...recorded.keys()]);
+  for (const [path, r] of recorded) {
+    const diff = changedKeys(store.paths.repoRoot, path, heads.get(path) ?? null);
+    const actors = new Set<string>();
+    for (const side of ["added", "removed"] as const) {
+      for (const [actor, key] of r[side]) {
+        if (!diff || diff[side](key)) actors.add(actor); // no text diff: count them
+      }
+    }
+    if (actors.size > 0) out.set(path, [...actors].sort());
+  }
+  return out;
+}
+
+/** The line keys a path's uncommitted diff adds and removes, or null when it has
+ * no text diff. Before the grammars load, keys carry no symbol: compare texts. */
+function changedKeys(repoRoot: string, path: string, head: string | null) {
+  const current = readWorktree(repoRoot, path);
+  if ((head !== null && looksBinary(head)) || (current !== null && looksBinary(current))) return null;
+  const { added, removed } = changedLineSets(path, head, current);
+  if (symbolsReady()) return { added: (k: string) => added.has(k), removed: (k: string) => removed.has(k) };
+  const texts = (keys: Set<string>) => new Set([...keys].map(keyText));
+  const [a, r] = [texts(added), texts(removed)];
+  return { added: (k: string) => a.has(keyText(k)), removed: (k: string) => r.has(keyText(k)) };
 }
 
 /**
@@ -356,6 +439,47 @@ export function denyReason(mutation: GitMutation, actors: string[]): string {
     `it can commit their staged work under your message or destroy their staging. ` +
     `Commit your own lines with \`quilt commit --mine -m "<message>"\` (no staging needed). ` +
     `If you deliberately need raw git here, run \`quilt git -- ${mutation.sub} ...\` — it is recorded and snapshots the index first.`
+  );
+}
+
+/** Actors named in the state files. Runs no git, so it includes actors whose
+ * work is already committed; `dirtyActors` is the exact answer. */
+export function namedActors(store: Store): string[] {
+  const named = new Set<string>();
+  for (const file of Object.values(store.readOwnership().files)) {
+    for (const side of [file.added, file.removed]) for (const a of Object.values(side)) named.add(a);
+  }
+  for (const byKey of foldedAuthorship(store).values()) for (const a of byKey.values()) named.add(a);
+  return [...named];
+}
+
+/** Known repos holding two or more actors' uncommitted work. Reads the state
+ * files first, so idle repos cost no git subprocess. */
+export function sharedRepos(roots: string[]): { root: string; actors: string[] }[] {
+  const out: { root: string; actors: string[] }[] = [];
+  for (const root of roots) {
+    const store = new Store(root);
+    if (!store.initialized) continue;
+    if (namedActors(store).length < 2) continue;
+    const actors = dirtyActors(store);
+    if (actors.length >= 2) out.push({ root, actors });
+  }
+  return out;
+}
+
+export function unknownRepoReason(mutation: GitMutation, root: string): string {
+  return (
+    `Quilt: ${root} has recorded work from several actors, but no quilt command has run there on this ` +
+    `machine, so \`git ${mutation.sub}\` could not be checked. Run \`cd ${root} && quilt status\` once, then retry.`
+  );
+}
+
+export function hiddenTargetReason(mutation: GitMutation, shared: { root: string; actors: string[] }[]): string {
+  return (
+    `Quilt: cannot tell which folder this \`git ${mutation.sub}\` runs in (it comes from a variable or ` +
+    `substitution), and several actors have uncommitted work in ${shared.map((s) => s.root).join(", ")}. ` +
+    `Re-run it with the full path written out: \`cd /full/path && git ${mutation.sub} ...\`. ` +
+    `In a checkout listed here, commit with \`quilt commit --mine -m "<message>"\` instead.`
   );
 }
 
@@ -465,16 +589,8 @@ export function stagedActorSpan(store: Store): Map<string, string[]> {
   const add = (actor: string, path: string) => {
     (byActor.get(actor) ?? byActor.set(actor, new Set()).get(actor)!).add(path);
   };
-  const ownership = store.readOwnership();
-  for (const [path, file] of Object.entries(ownership.files)) {
-    if (!staged.has(path)) continue;
-    for (const side of [file.added, file.removed]) {
-      for (const actor of Object.values(side)) add(actor, path);
-    }
-  }
-  for (const [path, byKey] of foldedAuthorship(store)) {
-    if (!staged.has(path)) continue;
-    for (const actor of byKey.values()) add(actor, path);
+  for (const [path, actors] of uncommittedActors(store, [...staged])) {
+    for (const actor of actors) add(actor, path);
   }
   return new Map([...byActor.entries()].map(([a, files]) => [a, [...files].sort()]));
 }

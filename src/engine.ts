@@ -81,7 +81,7 @@ export interface WorktreeModel {
   files: FileModel[];
 }
 
-function readWorktree(repoRoot: string, relPath: string): string | null {
+export function readWorktree(repoRoot: string, relPath: string): string | null {
   // Defense in depth: paths come from .quilt/ JSON (ownership/observed) which is
   // normally Quilt-written, but a hand-edited file could inject `../` — never
   // read a path that resolves outside the repo, and never follow a symlink.
@@ -138,7 +138,7 @@ function relevantPaths(store: Store): string[] {
 /** The ownership KEYS (symbol scope + text) added/removed between two texts, for
  * pruning ownership down to lines still in the diff. Keyed the same way reconcile
  * records them: adds scope to the new side, removes to the old side. */
-function changedLineSets(path: string, oldText: string | null, newText: string | null): {
+export function changedLineSets(path: string, oldText: string | null, newText: string | null): {
   added: Set<string>;
   removed: Set<string>;
 } {

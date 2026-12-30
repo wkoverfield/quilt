@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { Command } from "commander";
 import { randomUUID } from "node:crypto";
+import { createInterface } from "node:readline";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -20,6 +21,7 @@ import { runWatch, watcherRunning } from "./watch.js";
 import { DEFAULT_UI_PORT, openInBrowser, startUiServer } from "./ui.js";
 import {
   TELEMETRY_DISCLOSURE,
+  configDir,
   heartbeatEnabled,
   maybePromptForTelemetry,
   maybeSendHeartbeat,
@@ -40,6 +42,10 @@ import {
   attributionCoverage,
   captureLooksDark,
   type GitMutation,
+  hiddenTargetReason,
+  namedActors,
+  unknownRepoReason,
+  sharedRepos,
   darkCaptureWarning,
   hooksDirFor,
   classifyTokens,
@@ -60,6 +66,9 @@ import {
   applySetup,
   mergeHookSettings,
   planUserSetup,
+  claudeDir,
+  userHooksWired,
+  userSettingsPath,
   appendCoordination,
   newToGit,
   planGitignore,
@@ -70,7 +79,7 @@ import {
 import { adoptClaimHolder, recordAuthorship, capturedBySelf, readAuthorship, settleCommittedAuthorship } from "./authorship.js";
 import type { ActiveContext } from "./session.js";
 import { repoRelative } from "./paths.js";
-import { commandTargets, quiltRootOf, quiltRoots, recallRoots, registerRepo, rememberRoots, targetRoots } from "./shelltargets.js";
+import { commandTargets, knownRepos, unknownRoots, quiltRootOf, quiltRoots, recallRoots, registerRepo, rememberRoots, targetRoots } from "./shelltargets.js";
 import { buildCommitProvenance, readCommitProvenance } from "./provenance.js";
 import { VERSION } from "./version.js";
 import type { Actor, ActorType, Config, Session } from "./types.js";
@@ -424,6 +433,49 @@ function planWorkspaceRoot(wsRoot: string): SetupStep[] {
   return steps;
 }
 
+const USER_HOOKS_HINT =
+  "\nThe hooks load only for sessions started in this folder. To load them for sessions\n" +
+  "started anywhere: quilt setup --global\n";
+
+/** Offer only to Claude Code users who do not have the user-level hooks. */
+function userHooksOffered(): boolean {
+  return existsSync(claudeDir()) && !userHooksWired() && planUserSetup().wired !== false;
+}
+
+/**
+ * Project hooks load only for sessions started in that project, so setup offers
+ * the user-level hooks too. It asks once per machine and only at a terminal;
+ * anywhere else it prints the command and leaves the user settings alone.
+ */
+async function offerUserHooks(): Promise<void> {
+  if (!userHooksOffered()) return;
+  const declined = join(configDir(), "global-hooks-declined");
+  if (!process.stdin.isTTY || !process.stdout.isTTY || process.env.CI || existsSync(declined)) {
+    process.stdout.write(pc.dim(USER_HOOKS_HINT));
+    return;
+  }
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const answer = await new Promise<string>((done) => {
+    rl.once("close", () => done("n")); // Ctrl-D is not consent
+    rl.question(
+      `\nLoad these hooks for Claude Code sessions started in any folder?\n` +
+        pc.dim(`  Adds them to ${userSettingsPath()}. They do nothing in repos without Quilt.\n`) +
+        "[Y/n] ",
+      done,
+    );
+  });
+  rl.close();
+  if (/^(y(es)?)?$/i.test(answer.trim())) {
+    const step = planUserSetup();
+    applySetup([step]);
+    printSetupStep(step, false);
+    return;
+  }
+  mkdirSync(configDir(), { recursive: true });
+  writeFileSync(declined, "");
+  process.stdout.write(pc.dim("  Skipped. Add them any time: quilt setup --global\n"));
+}
+
 /**
  * `quilt setup` from a directory that isn't a repo but CONTAINS repos: treat it
  * as a workspace. Sessions started here load hooks/instructions from HERE, and
@@ -521,6 +573,7 @@ async function workspaceSetup(wsRoot: string, children: string[], dryRun: boolea
         pc.dim(`  Update: quilt update   (or: ${NPM_UPDATE_COMMAND})\n`),
     );
   }
+  await offerUserHooks();
 }
 
 /** Print active advisory claims below a status view. When `forActor` is set,
@@ -783,6 +836,7 @@ program
       }
       for (const s of steps) printSetupStep(s, true);
       printSetupStep(preCommitStep(preCommitPlanned), true);
+      if (userHooksOffered()) process.stdout.write(pc.dim(USER_HOOKS_HINT));
       if (exposed.length > 0) printExposureNotice(exposed, repoVisibility(root));
       printTrackedConfigNotice(gitChoice.tracked, true);
       process.stdout.write(
@@ -865,6 +919,8 @@ program
           pc.dim(`  Update: quilt update   (or: ${NPM_UPDATE_COMMAND})\n`),
       );
     }
+
+    await offerUserHooks();
 
     // Heartbeat disclosure prints unconditionally (TTY or not): default-on
     // telemetry that never announces itself is not disclosed telemetry.
@@ -2027,6 +2083,29 @@ async function runBashGuard(): Promise<void> {
     const cwd = input.cwd ?? process.cwd();
     const targets = commandTargets(input.command, cwd);
     const stores = targetRoots(targets, cwd).map((root) => new Store(root));
+    const deny = (reason: string): void => {
+      process.stdout.write(
+        JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: "PreToolUse",
+            permissionDecision: "deny",
+            permissionDecisionReason: reason,
+          },
+        }) + "\n",
+      );
+    };
+    if (targets.mutations.length > 0) await initSymbols(); // ledger keys are symbol-scoped
+    const lost = targets.mutations.find((m) => m.hidden);
+    const shared = lost ? sharedRepos(knownRepos()) : [];
+    if (lost && shared.length > 0) {
+      deny(hiddenTargetReason(lost.mutation, shared));
+      return void process.exit(0);
+    }
+    for (const { root, mutation } of unknownRoots(targets, cwd)) {
+      if (namedActors(new Store(root)).length < 2) continue;
+      deny(unknownRepoReason(mutation, root));
+      return void process.exit(0);
+    }
     if (stores.length === 0) return void process.exit(0);
 
     // The mutation each repo is about to see, keyed by root. Decide every
@@ -2041,15 +2120,7 @@ async function runBashGuard(): Promise<void> {
       const mutation = mutations.get(store.paths.repoRoot);
       const actors = mutation ? dirtyActors(store) : [];
       if (!mutation || actors.length < 2) continue;
-      process.stdout.write(
-        JSON.stringify({
-          hookSpecificOutput: {
-            hookEventName: "PreToolUse",
-            permissionDecision: "deny",
-            permissionDecisionReason: denyReason(mutation, actors),
-          },
-        }) + "\n",
-      );
+      deny(denyReason(mutation, actors));
       return void process.exit(0);
     }
 
@@ -2173,13 +2244,14 @@ function runGitPassthrough(rawArgs: string[]): void {
  * the COMMITTER, so a commit of one actor's staged tree always passes here —
  * the Bash-tool guard is the layer that knows who is acting. Fail-open.
  */
-function runPreCommitGuard(): void {
+async function runPreCommitGuard(): Promise<void> {
   try {
     if (process.env[PASSTHROUGH_ENV] === "1") return void process.exit(0);
     const root = repoRoot(process.cwd());
     if (!root) return void process.exit(0);
     const store = new Store(root);
     if (!store.initialized) return void process.exit(0);
+    await initSymbols();
     const span = stagedActorSpan(store);
     if (span.size >= 2) {
       // stdout, and the dedicated refusal code: the shim silences stderr (an
