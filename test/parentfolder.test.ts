@@ -287,3 +287,131 @@ test("setup --global merges the hooks into the user settings and is idempotent",
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("variables resolve only when their value is known", () => {
+  const targets = (c: string) => commandTargets(c, "/w").mutations.map((m) => (m.hidden ? "?" : m.dir));
+  const cases: [string, string[]][] = [
+    ['D=/r/shop; cd "$D" && git add -A', ["/r/shop"]],
+    ['D=/r; git -C "${D}/shop" add -A', ["/r/shop"]],
+    ["export D=/r/shop\ncd $D\ngit add -A", ["/r/shop"]],
+    ['cd "$(git rev-parse --show-toplevel)" && git add -A', ["/w"]],
+    ['cd "$QT_UNSET" && git add -A', ["?"]],
+    ['cd "$QT_UNSET" && cd /r/shop && git add -A', ["/r/shop"]],
+    ['cd "$QT_UNSET" && cd src && git add -A', ["?"]],
+    ['D=$(find-repo); cd "$D" && git add -A', ["?"]],
+    ['git -C "$QT_UNSET" add -A', ["?"]],
+    ["cd - && git add -A", ["?"]],
+    ["read D; cd $D && git add -A", ["?"]],
+    ["D=/r; for D in a b; do cd $D && git add -A; done", ["?"]],
+    ['D=/r/shop true; cd "$D" && git add -A', ["?"]],
+    ["cd /r && cd $PWD/shop && git add -A", ["/r/shop"]],
+    ["if true; then git add -A; fi", ["/w"]],
+  ];
+  for (const [command, want] of cases) assert.deepEqual(targets(command), want, command);
+});
+
+test("heredoc bodies are data unless a shell runs them", () => {
+  const count = (c: string) => commandTargets(c, "/w").mutations.length;
+  assert.equal(count("cat > n.md <<'EOF'\ngit add -A\nEOF\nls"), 0);
+  assert.equal(count("cat <<-EOF > n.md\n\tgit add -A\n\tEOF\nls"), 0);
+  assert.equal(count("cat > a <<A && cat > b <<B\ngit add -A\nA\ngit commit\nB\n"), 0);
+  assert.equal(count("cat > run.sh <<EOF\ngit add -A\nEOF"), 0);
+  assert.equal(count("cat > n.md <<EOF\ntext\nEOF\ngit add -A"), 1);
+  assert.equal(count("bash <<EOF\ngit add -A\nEOF"), 1);
+  assert.equal(count("cat <<EOF | sh\ngit add -A\nEOF"), 1);
+  assert.equal(count("cat <<< hi; git add -A"), 1);
+  assert.equal(count('echo "<<EOF"\ngit add -A'), 1);
+  assert.ok(commandTargets("python3 - <<'E'\nopen('/r/shop/a.js').read()\nE", "/w").dirs.includes("/r/shop/a.js"));
+});
+
+/** Two agents with uncommitted work in `repo`. */
+function shareRepo(repo: string, from: string) {
+  bash(A, `cd ${repo} && printf 'export const x = 1;\\n' > src/x.js`, from);
+  bash(B, `cd ${repo} && printf 'export const y = 1;\\n' > src/y.js`, from);
+}
+
+test("a git command with a hidden target is refused only while a known repo is shared", () => {
+  const { ws, repo } = workspace();
+  try {
+    const hidden = 'cd "$(cat where)" && git add -A';
+    writeFileSync(join(ws, "where"), ws);
+    assert.equal(bash(A, hidden, ws).denied, null, "nothing at risk");
+    shareRepo(repo, ws);
+    const { denied } = bash(A, hidden, ws);
+    assert.match(denied ?? "", /cannot tell which folder/);
+    assert.ok(denied!.includes(repo));
+    assert.equal(bash(A, 'cd "$(cat where)" && git status', ws).denied, null, "reads are never refused");
+    assert.equal(bash(A, `cd ${ws} && git add -A`, ws).denied, null, "a written-out path elsewhere is allowed");
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("sessions started many levels up are guarded and captured", () => {
+  const { ws, repo } = workspace(["a/b/c/d/shop"]);
+  try {
+    shareRepo(repo, ws);
+    assert.match(bash(A, "cd a/b/c && git -C d/shop add -A", ws).denied ?? "", /2 actors/);
+    assert.match(bash(A, `D=${repo}; cd "$D" && git add -A`, ws).denied ?? "", /2 actors/);
+    assert.match(bash(A, "for r in 1; do git -C a/b/c/d/shop add -A; done", ws).denied ?? "", /2 actors/);
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("agents whose work is already committed do not make a repo shared", () => {
+  const { ws, repo } = workspace();
+  try {
+    spawnSync("node", [CLI, "setup"], { cwd: repo, env });
+    spawnSync("git", ["add", "-A"], { cwd: repo });
+    spawnSync("git", ["commit", "-qm", "setup"], { cwd: repo, env: { ...env, QUILT_GIT_PASSTHROUGH: "1" } });
+    assert.ok(existsSync(join(repo, ".git", "hooks", "pre-commit")));
+    bash(A, "cd shop && printf 'export const x = 1;\\n' > src/x.js", ws);
+    bash(A, `cd shop && quilt --as ${ID_A} commit --mine -m x`, ws);
+    bash(B, "cd shop && printf 'export const y = 2;\\n' >> src/x.js", ws);
+    assert.equal(bash(B, "cd shop && git add -A", ws).denied, null);
+    const commit = spawnSync("git", ["commit", "-qm", "y"], { cwd: repo, env: { ...env, PATH: `${shim()}:${env.PATH}` }, encoding: "utf8" });
+    assert.equal(commit.status, 0, commit.stdout); // the pre-commit hook agrees
+    // Both have lines in the same file's diff again: shared.
+    bash(A, "cd shop && printf 'export const z = 3;\\n' >> src/x.js", ws);
+    bash(B, "cd shop && printf 'export const w = 4;\\n' >> src/x.js", ws);
+    assert.match(bash(B, "cd shop && git add -A", ws).denied ?? "", /2 actors/);
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("a shared repo no quilt command has run in is refused without running git there", () => {
+  const { ws, repo } = workspace();
+  const repos = join(env.QUILT_TELEMETRY_DIR!, "repos.json");
+  try {
+    shareRepo(repo, ws);
+    writeFileSync(repos, "[]");
+    const marker = join(ws, "ran");
+    writeFileSync(join(repo, ".gitattributes"), "* filter=x\n");
+    spawnSync("git", ["config", "filter.x.clean", `touch ${marker}; cat`], { cwd: repo });
+    assert.match(bash(A, "cd shop && git add -A", ws).denied ?? "", /quilt status/);
+    assert.equal(existsSync(marker), false);
+    spawnSync("git", ["config", "--unset", "filter.x.clean"], { cwd: repo });
+    assert.equal(spawnSync("node", [CLI, "status"], { cwd: repo, env }).status, 0);
+    assert.match(bash(A, "cd shop && git add -A", ws).denied ?? "", /2 actors/);
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("setup without a terminal names the global option and leaves user settings alone", () => {
+  const { ws, repo } = workspace();
+  const dir = mkdtempSync(join(tmpdir(), "quilt-user-"));
+  try {
+    const run = (...a: string[]) => spawnSync("node", [CLI, "setup", ...a], { cwd: repo, env: { ...env, CLAUDE_CONFIG_DIR: dir }, encoding: "utf8" });
+    assert.match(run("--dry-run").stdout, /quilt setup --global/);
+    assert.match(run().stdout, /quilt setup --global/);
+    assert.equal(existsSync(join(dir, "settings.json")), false);
+    run("--global");
+    assert.doesNotMatch(run().stdout, /quilt setup --global/);
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

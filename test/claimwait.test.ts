@@ -50,7 +50,7 @@ test("claim --wait blocks, then grants the moment the holder releases", async ()
     const done = new Promise<number>((res) => b.on("exit", (c) => res(c ?? 1)));
 
     // Give B time to enter the wait, then A releases.
-    await new Promise((r) => setTimeout(r, 1500));
+    for (let i = 0; i < 100 && !/waiting/.test(out); i++) await new Promise((r) => setTimeout(r, 100));
     assert.match(out, /waiting/, "B reported it was waiting");
     assert.equal(quilt(dir, ["release", "shared.js"], "A").status, 0);
 

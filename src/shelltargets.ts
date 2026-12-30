@@ -3,15 +3,16 @@
 // about `cd repo && git add -A`, `git -C repo add -A`, or a heredoc written to
 // /abs/repo/file. The Bash hooks resolve from the command text as well as cwd.
 //
-// This reads the command, it does not run it: variables and substitutions are
-// not expanded, and a `cd` inside a subshell is treated as if it persisted.
-// Such commands are marked `uncertain`.
+// This reads the command, it does not run it. Variables resolve only when the
+// command assigns them a literal or the hook's own environment has them; other
+// substitutions do not resolve, and a `cd` inside a subshell is treated as if it
+// persisted. Commands affected by that are marked `uncertain` or `hidden`.
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { configDir } from "./telemetry.js";
-import { classifyTokens, shellSegments, type GitMutation } from "./gitguard.js";
+import { COMMAND_PREFIXES, classifyTokens, shellSegments, type GitMutation } from "./gitguard.js";
 
 export interface CommandTargets {
   /** The command changes directory in a way this reader cannot follow (`cd -`,
@@ -21,7 +22,12 @@ export interface CommandTargets {
   /** Directories the command works in or names a path under, cwd first. */
   dirs: string[];
   /** Index-mutating git invocations and the directory each one runs in. */
-  mutations: { dir: string; mutation: GitMutation }[];
+  mutations: {
+    dir: string;
+    mutation: GitMutation;
+    /** The real directory is unknown and may be any repo, named or not. */
+    hidden: boolean;
+  }[];
   /** `quilt claim` invocations made under an explicitly chosen name. */
   claims: { dir: string; actor: string }[];
 }
@@ -31,10 +37,19 @@ export interface CommandTargets {
 const MAX_PATH_TOKENS = 200;
 const SHELLS = new Set(["sh", "bash", "zsh", "dash"]);
 
-function expand(token: string, dir: string): string | null {
-  const t = token
-    .replace(/^~(?=\/|$)/, homedir())
-    .replace(/^\$(?:HOME\b|\{HOME\})/, homedir());
+/** Variables the command itself assigned; null when the value is not literal. */
+type Vars = Map<string, string | null>;
+
+function substitute(token: string, vars: Vars): string {
+  return token.replace(/\$(?:(\w+)|\{(\w+)\})/g, (whole, bare?: string, braced?: string) => {
+    const name = (bare ?? braced)!;
+    const value = vars.has(name) ? vars.get(name) : name === "HOME" ? homedir() : process.env[name];
+    return value || whole; // unset or empty stays unresolved: never guess
+  });
+}
+
+function expand(token: string, dir: string, vars: Vars): string | null {
+  const t = substitute(token.replace(/^~(?=\/|$)/, homedir()), vars);
   if (t === "" || t.includes("$") || t.includes("\0") || t.length > 1024) return null;
   return resolve(dir, t);
 }
@@ -51,50 +66,100 @@ export function commandTargets(command: string, cwd: string): CommandTargets {
   const out: CommandTargets = { uncertain: false, dirs: [cwd], mutations: [], claims: [] };
   let budget = MAX_PATH_TOKENS;
 
-  const walk = (text: string, start: string, depth: number): void => {
+  const vars: Vars = new Map();
+  const assign = (t: string): void => {
+    const eq = t.indexOf("=");
+    if (eq <= 0 || !/^\w+$/.test(t.slice(0, eq))) return;
+    const value = substitute(t.slice(eq + 1).replace(/^~(?=\/|$)/, homedir()), vars);
+    vars.set(t.slice(0, eq), value.includes("$") ? null : value);
+  };
+
+  const walk = (text: string, start: string, depth: number, startHidden = false): void => {
+    let hidden = startHidden;
+    let moved = false;
+    const track = (): void => {
+      vars.set("PWD", hidden ? null : dir);
+      vars.set("OLDPWD", null);
+    };
     if (/[(`]\s*(?:cd|pushd)\b/.test(text)) out.uncertain = true;
     let dir = start;
+    track();
     let exported: string | null = null;
-    for (const tokens of shellSegments(text)) {
+    const namePaths = (tokens: string[]): void => {
+      for (const t of tokens) {
+        if (budget <= 0) break;
+        const p = pathOf(t);
+        if (p === null) continue;
+        budget--;
+        const abs = expand(p, dir, vars);
+        if (abs) out.dirs.push(abs);
+      }
+    };
+    const heredocs: string[] = [];
+    for (const tokens of shellSegments(text, (body) => heredocs.push(body))) {
       let i = 0;
       let actor = exported;
       if (tokens[0] === "export") {
-        for (const t of tokens.slice(1)) if (t.startsWith("QUILT_ACTOR=")) exported = t.slice(12) || null;
+        for (const t of tokens.slice(1)) {
+          assign(t);
+          if (t.startsWith("QUILT_ACTOR=")) exported = t.slice(12) || null;
+        }
         continue;
       }
       for (; i < tokens.length; i++) {
         const t = tokens[i]!;
         if (t.startsWith("QUILT_ACTOR=")) actor = t.slice(12) || null;
-        else if (!/^[A-Za-z_]\w*=/.test(t) && !["env", "command", "nohup", "time", "sudo"].includes(t)) break;
+        else if (!/^[A-Za-z_]\w*=/.test(t) && !COMMAND_PREFIXES.has(t)) break;
       }
+      // The shell sets these at run time.
+      if (tokens[0] === "for") vars.set(tokens[1] ?? "", null);
+      if (tokens[i] === "read") for (const t of tokens.slice(i + 1)) vars.set(t, null);
+      // Assignments alone persist; before a command they apply only to it.
+      if (i === tokens.length) tokens.forEach(assign);
       const head = basename(tokens[i] ?? "");
       const rest = tokens.slice(i + 1);
 
       if (head === "popd") {
         out.uncertain = true;
+        if (!moved) hidden = true;
         continue;
       }
       if (head === "cd" || head === "pushd") {
         if (head === "pushd" || rest.includes("-")) out.uncertain = true;
         const arg = rest.find((t) => !t.startsWith("-"));
-        const next = rest.includes("-") ? null : expand(arg ?? homedir(), dir);
-        if (next) out.dirs.push((dir = next));
-        else out.uncertain = true;
+        const target = arg ?? homedir();
+        const next = rest.includes("-") ? null : expand(target, dir, vars);
+        if (next) {
+          out.dirs.push((dir = next));
+          if (isAbsolute(substitute(target, vars)) || target.startsWith("~")) hidden = false;
+        } else {
+          out.uncertain = true;
+          // Back to somewhere this command already named, or to anywhere at all.
+          if (!rest.includes("-") || !moved) hidden = true;
+        }
+        moved = true;
+        track();
         continue;
       }
       if (SHELLS.has(head) && depth < 3) {
         const c = rest.findIndex((t) => /^-[a-zA-Z]*c$/.test(t));
         if (c >= 0 && rest[c + 1] !== undefined) {
-          walk(rest[c + 1]!, dir, depth + 1);
+          walk(rest[c + 1]!, dir, depth + 1, hidden);
           continue;
         }
       }
 
       let at = dir;
+      let atHidden = hidden;
       const retarget = (to: string): void => {
-        const next = expand(to, at);
-        if (next) at = next;
-        else out.uncertain = true;
+        const next = expand(to, at, vars);
+        if (next) {
+          at = next;
+          if (isAbsolute(substitute(to, vars))) atHidden = false;
+        } else {
+          out.uncertain = true;
+          atHidden = true;
+        }
       };
       const git = tokens.findIndex((t) => basename(t) === "git");
       if (git >= 0) {
@@ -107,7 +172,7 @@ export function commandTargets(command: string, cwd: string): CommandTargets {
         if (at !== dir) out.dirs.push(at);
       }
       const mutation = classifyTokens(tokens);
-      if (mutation) out.mutations.push({ dir: at, mutation });
+      if (mutation) out.mutations.push({ dir: at, mutation, hidden: atHidden });
 
       if (head === "quilt" && rest.includes("claim")) {
         const as = rest.indexOf("--as");
@@ -116,17 +181,13 @@ export function commandTargets(command: string, cwd: string): CommandTargets {
         if (name && !name.includes("$")) out.claims.push({ dir, actor: name });
       }
 
-      for (const t of tokens) {
-        if (budget <= 0) break;
-        const p = pathOf(t);
-        if (p === null) continue;
-        budget--;
-        const abs = expand(p, dir);
-        if (abs) out.dirs.push(abs);
-      }
+      namePaths(tokens);
     }
+    // A script passed by heredoc can write to the paths it names.
+    for (const body of heredocs) shellSegments(body).forEach(namePaths);
   };
-  walk(command, cwd, 0);
+  // The one substitution common enough to resolve: it names the repo it runs in.
+  walk(command.replace(/(\bcd\s+"?|\s-C\s+"?)\$\(\s*git rev-parse --show-toplevel\s*\)/g, "$1."), cwd, 0);
   out.dirs = [...new Set(out.dirs)];
   return out;
 }
@@ -167,7 +228,7 @@ export function quiltRoots(paths: string[]): string[] {
 
 const knownReposFile = (): string => join(configDir(), "repos.json");
 
-function knownRepos(): string[] {
+export function knownRepos(): string[] {
   try {
     const list: unknown = JSON.parse(readFileSync(knownReposFile(), "utf8"));
     return Array.isArray(list) ? list.filter((r): r is string => typeof r === "string") : [];
@@ -190,6 +251,16 @@ export function registerRepo(dir: string): void {
   } catch {
     /* best-effort: the repo stays reachable from inside it */
   }
+}
+
+/** Quilt repos a command mutates that no quilt command has run in. */
+export function unknownRoots(targets: CommandTargets, cwd: string): { root: string; mutation: GitMutation }[] {
+  const home = quiltRootOf(cwd);
+  const known = new Set(knownRepos());
+  return targets.mutations.flatMap(({ dir, mutation }) => {
+    const root = quiltRootOf(dir);
+    return root && root !== home && !known.has(root) ? [{ root, mutation }] : [];
+  });
 }
 
 /** The repos a command may be coordinated in: the one it runs from, plus any

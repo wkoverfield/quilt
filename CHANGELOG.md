@@ -10,6 +10,11 @@ All notable changes to Quilt are documented here. The format is based on
 
 - `quilt setup --global` adds the hooks to the Claude Code user settings, so
   they load for sessions started in any folder. `quilt doctor` recognizes them.
+- `quilt setup` offers to add those user-level hooks. It asks once per machine,
+  only at a terminal; elsewhere it prints the command.
+- The raw-git guard refuses a mutating git command whose folder it cannot
+  determine (`cd "$(...)" && git add`) while a known repo holds several actors'
+  uncommitted work. Assigned and exported variables are resolved.
 - The hooks tell each agent its own quilt id after its first command or edit in
   a checkout, so it can pass `QUILT_ACTOR` to `quilt claim` and
   `quilt commit --mine`.
@@ -27,6 +32,13 @@ All notable changes to Quilt are documented here. The format is based on
 
 - The raw-git guard and shell-write capture missed commands aimed at a repo from
   outside it (`cd repo && git add -A`, `git -C repo ...`).
+- The raw-git guard and the pre-commit hook counted actors whose lines were
+  already committed as soon as the same file changed again, so a solo session
+  could be refused.
+- Heredoc bodies that mention git commands no longer trigger the raw-git guard,
+  unless the heredoc is run by a shell.
+- The raw-git guard missed git commands after `do`, `then` and other shell
+  keywords, and in Quilt repos it had not seen on this machine.
 - Code written through the shell could be credited to whichever actor ran quilt
   next, because the capture hook recorded it without symbol scope.
 - A long shell call could be credited with a reserved file another agent wrote

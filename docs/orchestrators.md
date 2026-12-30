@@ -118,13 +118,20 @@ Hooks resolve the repo from the work, not from where the session started. Edits
 use the file's path. Shell commands use `cd`, `git -C`, nested `sh -c`, and the
 paths the command names, as well as the working directory. From outside a repo,
 a shell command is matched only to repos where a `quilt` command has been run
-before (kept in `~/.config/quilt/repos.json`). Variables other than `$HOME` are
-not expanded, so `cd "$DIR" && git add -A` from outside the repo is not seen.
+before (kept in `~/.config/quilt/repos.json`). The depth of the starting folder
+does not matter.
+
+Variables resolve when the command assigns them a literal value or the hook's
+environment has them. When the folder of a mutating git command still cannot be
+determined (`cd "$(find-repo)" && git add -A`), the guard refuses it while any
+known repo holds several actors' uncommitted work, and asks for the full path.
+A script that changes a repo its command never names is not captured; those
+lines stay unattributed until an actor claims the file.
 
 Sessions load hooks from the folder they START in. If you start sessions above
 your repos, either:
 
-- run `quilt setup --global` once. It adds the hooks to your Claude Code user
+- accept the offer in `quilt setup`, or run `quilt setup --global` once. It adds the hooks to your Claude Code user
   settings, which load everywhere, and they do nothing in a repo where Quilt is
   not initialized; or
 - run `quilt setup` at a workspace root that directly contains the repos. It
